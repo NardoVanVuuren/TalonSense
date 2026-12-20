@@ -1,0 +1,10 @@
+/build/
+.vs/
+*.user
+*.suo
+*.exe
+*.pdb
+*.log
+*.zip
+Thumbs.db
+Desktop.ini
