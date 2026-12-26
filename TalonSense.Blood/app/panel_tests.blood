@@ -1,0 +1,125 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+// Offline acceptance tests. The release entry has no alternate data source.
+priv fn ready_panel() -> Panel {
+    let r = Reply {
+        data:Readings { valid:true,profile:1,fans:65,cpu_temp:66,gpu_temp:59,cpu_rpm:2545,gpu_rpm:2533 },
+        supply:Supply { known:true,ac:true,charge:100 }, notice:.Ok,sampled_at:400,
+    }
+    Panel { latest:.Ok,report:r,visible:true,known:400,now:400 }
+}
+
+test "each visible control and its center hit target agree" {
+    let keys:[Key;19] = [.Quiet,.Balanced,.Performance,.Turbo,.Eco,.Auto,.Boost,.Max,
+        .CpuMinus,.CpuTrack,.CpuPlus,.GpuMinus,.GpuTrack,.GpuPlus,.Cancel,.Apply,.Menu,.Hide,.Exit]
+    let p = ready_panel()
+    for state in 0..4 {
+        p.report.supply.ac = state%2 == 0
+        p.editor = state > 1
+        for key in keys {
+            if shown(p,key) {
+                let z = zone(key,battery(p))
+                assert z.x >= 0.0 && z.y >= 0.0 && z.x+z.w <= PANEL_W && z.y+z.h <= PANEL_H
+                assert hit(p,z.x+z.w/2.0,z.y+z.h/2.0) == key
+            }
+        }
+    }
+    assert hit(p,-1.0,-1.0) == .None && hit(p,513.0,400.0) == .None
+}
+
+test "Boost drafts, slider limits, Escape and apply are separate" {
+    let p = ready_panel()
+    activate(mut p,.Boost)
+    assert p.editor && !p.pending && p.cpu == 55 && p.gpu == 65
+    slide(mut p,.CpuTrack,-500.0)
+    slide(mut p,.GpuTrack,500.0)
+    assert p.cpu == 25 && p.gpu == 95 && !p.pending
+    activate(mut p,.CpuMinus)
+    activate(mut p,.GpuPlus)
+    assert p.cpu == 25 && p.gpu == 95
+    p.focus = .CpuTrack
+    keyboard(mut p,39,false,false)
+    assert !p.pending && p.cpu == 30
+    keyboard(mut p,27,false,false)
+    assert !p.editor && !p.pending && p.visible
+    activate(mut p,.Boost)
+    activate(mut p,.Apply)
+    assert p.pending && !p.editor && p.next.intent == .Boost && p.next.cpu == 30 && p.next.gpu == 95
+    activate(mut p,.Max)
+    assert p.next.intent == .Boost
+}
+
+test "a queued click is revalidated after refresh, quit takes priority" {
+    let p = ready_panel()
+    p.busy = true
+    activate(mut p,.Turbo)
+    assert p.pending && p.next.intent == .Power && p.next.mode == TURBO
+    let next = p.report
+    next.supply.ac = false
+    received(mut p,next)
+    assert !p.pending && p.latest == .PowerRequired
+    assert !shown(p,.Turbo) && shown(p,.Eco)
+    assert !enabled(p,.Max) && !enabled(p,.Boost) && enabled(p,.Eco)
+    activate(mut p,.Eco)
+    assert p.pending && p.next.mode == ECO
+    activate(mut p,.Exit)
+    assert p.next.intent == .Quit && p.wants_quit && !p.closed
+}
+
+test "no defaults or input when telemetry is stale, Auto remains accessible" {
+    let p = ready_panel()
+    p.now = 8400
+    assert !fresh(p) && !marked(p,.Balanced) && !marked(p,.Auto)
+    assert !enabled(p,.Max) && !enabled(p,.Boost) && !enabled(p,.Performance)
+    assert enabled(p,.Auto)
+    activate(mut p,.Max)
+    assert !p.pending
+    activate(mut p,.Auto)
+    assert p.pending && p.next.intent == .Automatic
+    let f = Panel { report:Reply { ended:true,notice:.WrongMachine }, latest:.WrongMachine }
+    assert !enabled(f,.Auto) && !enabled(f,.Boost) && !enabled(f,.Max)
+    assert enabled(f,.Exit)
+}
+
+test "failed exit puts recovery visibly back in the user's hands" {
+    let p = ready_panel()
+    p.visible = false
+    p.wants_quit = true
+    p.sent = .Quit
+    p.busy = true
+    received(mut p,Reply { owns:true,notice:.AutoFailed })
+    assert !p.closed && p.show && !p.busy && !p.wants_quit
+    assert p.latest == .AutoFailed && enabled(p,.Auto)
+    activate(mut p,.Auto)
+    assert p.next.intent == .Automatic
+}
+
+test "the active profile is never guessed from the power source" {
+    let p = ready_panel()
+    p.report.data.profile = 2
+    assert !marked(p,.Balanced) && !marked(p,.Quiet)
+    p.report.data.cpu_temp = 0
+    assert !enabled(p,.Boost) && !enabled(p,.Performance) && enabled(p,.Max)
+    assert enabled(p,.Balanced) && enabled(p,.Auto)
+    assert rpm_label(0) == "0" && rpm_label(999) == "999"
+    assert rpm_label(1007) == "1,007" && rpm_label(2020) == "2,020" && rpm_label(12000) == "12,000"
+}
+
+test "window stays inside the work area and text uses real display units" {
+    let b = Bounds { right:1920,bottom:1032 }
+    assert scale_for(144,b) == 1.5
+    let compact = Bounds { right:1280,bottom:680 }
+    assert scale_for(192,compact)*PANEL_H <= 656.1
+    let p = ready_panel()
+    assert title_text(p) == "TalonSense - CPU 66 C / 2545 RPM - GPU 59 C / 2533 RPM - Balanced / Auto"
+}
+
+test "accessible names announce selection and the two independent requests" {
+    let p = ready_panel()
+    assert control_name(p,.Auto) == "Automatic cooling selected"
+    assert control_name(p,.Balanced) == "Balanced selected"
+    assert control_name(p,.Boost) == "Edit fan boost"
+    assert control_name(p,.GpuMinus) == "Decrease GPU boost, 65 percent"
+    assert control_name(p,.CpuPlus) == "Increase CPU boost, 55 percent"
+}

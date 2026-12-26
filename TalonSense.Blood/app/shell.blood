@@ -1,0 +1,154 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+// MonitorFromPoint takes a signed POINT by value on Windows x64.
+priv fn signed_coordinate(n:i32) -> u64 {
+    if n < 0 { (4294967296+n.to_i64()).to_u64() } else { n.to_u64() }
+}
+
+priv fn desktop(hwnd:u64) -> Bounds needs { Ui } {
+    let pt = Point {}
+    let monitor = if hwnd == 0 && Ui.mouse(mut pt) != 0 {
+        Ui.monitor(signed_coordinate(pt.x)+signed_coordinate(pt.y)*4294967296,2)
+    } else { Ui.screen_for(hwnd,2) }
+    let bounds = MonitorInfo {}
+    if monitor != 0 && Ui.info(monitor,mut bounds) != 0 { return bounds.work }
+    let area = Bounds {}
+    if Ui.work_area(48,0,mut area,0) == 0 {
+        area.right = Ui.screen(0)
+        area.bottom = Ui.screen(1)
+    }
+    area
+}
+
+priv fn scale_for(dpi:u32,area:Bounds) -> f64 {
+    let requested = if dpi < 96 { 1.0 } else { dpi.to_f64()/96.0 }
+    let sx = (area.right-area.x-24).to_f64()/PANEL_W
+    let sy = (area.bottom-area.y-24).to_f64()/PANEL_H
+    let s = if requested > sx { sx } else { requested }
+    if s > sy { sy } else { s }
+}
+
+priv fn fit(mut c:Canvas,hwnd:u64,scale:f64,area:Bounds) -> bool needs { Ui,Gdi } {
+    let w = (PANEL_W*scale+0.5).to_i32()
+    let h = (PANEL_H*scale+0.5).to_i32()
+    let dc = Canvas {}
+    if !open_canvas(mut dc,hwnd,w,h,scale) {
+        drop_canvas(dc)
+        return false
+    }
+    let edge = (8.0*scale).to_i32()
+    if Ui.place(hwnd,0,area.right-w-edge,area.bottom-h-edge,w,h,0x0014) == 0 {
+        drop_canvas(dc)
+        return false
+    }
+    drop_canvas(c)
+    c = move dc
+    true
+}
+
+priv fn animations() -> bool needs { Ui } {
+    let value = Word {}
+    Ui.effects(0x1042,0,mut value,0) != 0 && value.value != 0
+}
+
+priv fn choose_icon() -> u64 needs { Ui } {
+    let id = Ui.load_icon(Ui.module(0),101,1,0,0,0x8040)
+    if id == 0 { Ui.icon(0,32512) } else { id }
+}
+
+priv fn profile_name(mode:u64) -> str {
+    if mode == QUIET { "Quiet" } else if mode == BALANCED { "Balanced" }
+    else if mode == PERFORMANCE { "Performance" } else if mode == TURBO { "Turbo" }
+    else if mode == ECO { "Eco" } else if mode == DEFAULT_MODE { "Default" } else { "Unknown" }
+}
+
+priv fn readout(n:u8) -> str {
+    if n == 0 { "--" } else { "$n" }
+}
+
+priv fn title_text(p:Panel) -> str {
+    if !fresh(p) {
+        let why = state_text(p)
+        return "TalonSense - $why"
+    }
+    let d = p.report.data
+    let cpu = readout(d.cpu_temp)
+    let gpu = readout(d.gpu_temp)
+    let a = d.cpu_rpm
+    let b = d.gpu_rpm
+    let mode = profile_name(d.profile.to_u64())
+    let fan = if d.fans.to_u64() == AUTO { "Auto" } else if d.fans.to_u64() == MAX_FANS { "Max" } else { "Boost" }
+    "TalonSense - CPU $cpu C / $a RPM - GPU $gpu C / $b RPM - $mode / $fan"
+}
+
+priv fn open_panel(mut p:Panel) {
+    p.show = true
+    p.refresh_at = 0
+    p.changed = true
+}
+
+priv fn popup(hwnd:u64,mut p:Panel) needs { Ui } {
+    let menu = Ui.menu()
+    if menu == 0 { return }
+    defer { let _ = Ui.destroy_menu(menu) }
+    let _ = Ui.item(menu,0,1,c"Open TalonSense")
+    let flags:u32 = if p.report.ended || p.wants_quit { 3 } else { 0 }
+    let _ = Ui.item(menu,flags,2,c"Automatic cooling")
+    let _ = Ui.item(menu,0x800,0,c"")
+    let _ = Ui.item(menu,0,3,c"Quit TalonSense")
+    let pt = Point {}
+    let _ = Ui.mouse(mut pt)
+    let _ = Ui.activate(hwnd)
+    let selected = Ui.popup(menu,0x102,pt.x,pt.y,0,hwnd,0)
+    let _ = Ui.post(hwnd,0,0,0)
+    if selected == 1 { open_panel(mut p) }
+    if selected == 2 && flags == 0 {
+        p.editor = false
+        enqueue(mut p,Command { intent:.Automatic })
+    }
+    if selected == 3 { activate(mut p,.Exit) }
+}
+
+priv fn pointer(hwnd:u64,mut p:Panel,scale:f64,id:u32,screen_x:i32,screen_y:i32) needs { Ui } {
+    // Mouse coordinates inside a native child are relative to that child.
+    let pt = Point { x:screen_x,y:screen_y }
+    if Ui.client(hwnd,mut pt) == 0 { return }
+    let x = pt.x.to_f64()/scale
+    let y = pt.y.to_f64()/scale
+    let k = hit(p,x,y)
+    if k != p.hot {
+        p.hot = k
+        p.changed = true
+    }
+    if id == 513 {
+        p.focus = .None
+        if k == .Drag {
+            let _ = Ui.uncapture()
+            let _ = Ui.send(hwnd,0x00A1,2,0)
+            return
+        }
+        if !enabled(p,k) { return }
+        p.down = k
+        p.changed = true
+        let _ = Ui.capture(hwnd)
+    }
+    let held = p.down
+    if held == .CpuTrack || held == .GpuTrack { slide(mut p,held,x) }
+    if id == 514 {
+        p.down = .None
+        p.changed = true
+        let _ = Ui.uncapture()
+        if held == k && shown(p,k) { activate(mut p,k) }
+    }
+    if k != .Drag && enabled(p,k) { let _ = Ui.set_cursor(Ui.cursor(0,32649)) }
+}
+
+priv fn forward_existing() -> bool needs { Ui } {
+    let old = Ui.previous(0,0,c"TalonSense.Blood.PHN16S71",0)
+    if old == 0 { old = Ui.find(0,c"TalonSense") }
+    if old == 0 { old = Ui.find(0,c"Fan & Power") }
+    if old == 0 { return false }
+    let reveal = Ui.message(c"FanPower.PHN16S71.Reveal.1")
+    reveal != 0 && Ui.post(old,reveal,0,0) != 0
+}

@@ -1,0 +1,204 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+// Only the worker that holds the original global lock constructs a Session.
+// The class, provider and path come from local WMI, never command line text.
+@derive(Copy)
+priv struct Session {
+    svc:u64
+    cls:u64
+    path:u64
+}
+
+priv fn identity_ok(maker:u64,model:u64,bios:u64) -> bool needs { Com, std.Unsafe } {
+    eq_bstr(maker,"Acer") && eq_bstr(model,"Predator PHN16S-71") && eq_bstr(bios,"V1.26")
+}
+
+priv fn text_field(row:u64,key:str,mut v:Variant) -> bool needs { Com, std.Unsafe } {
+    let kind = Word {}
+    property(row,key,mut v,mut kind) == 0 && kind.value == 8 && v.vt == 8 && v.data != 0
+}
+
+priv fn verified_pc(svc:u64) -> bool needs { Com, std.Unsafe } {
+    let pc = single(svc,"SELECT Manufacturer,Model FROM Win32_ComputerSystem")
+    if pc == 0 { return false }
+    defer release(pc)
+    let bios = single(svc,"SELECT SMBIOSBIOSVersion FROM Win32_BIOS")
+    if bios == 0 { return false }
+    defer release(bios)
+    let maker = Variant {}
+    let model = Variant {}
+    let version = Variant {}
+    defer { let _ = Com.clear(mut maker) }
+    defer { let _ = Com.clear(mut model) }
+    defer { let _ = Com.clear(mut version) }
+    text_field(pc,"Manufacturer",mut maker) && text_field(pc,"Model",mut model)
+        && text_field(bios,"SMBIOSBIOSVersion",mut version) && identity_ok(maker.data,model.data,version.data)
+}
+
+priv fn class_definition(svc:u64,cls:str) -> u64 needs { Com, std.Unsafe } {
+    if svc == 0 { return 0 }
+    let name = bstr(cls)
+    if name == 0 { return 0 }
+    defer Com.free(name)
+    let obj = Ref {}
+    if Com.object(slot(svc,6),svc,name,0,0,mut obj,0) != 0 { return 0 }
+    obj.value
+}
+
+priv fn instance(cls:u64) -> u64 needs { Com, std.Unsafe } {
+    if cls == 0 { return 0 }
+    let args = Ref {}
+    if Com.spawn_instance(slot(cls,15),cls,0,mut args) != 0 { return 0 }
+    args.value
+}
+
+// WMI represents CIM_UINT64 as a decimal BSTR and CIM_UINT32 as VT_I4.
+// Preserve all 64 bits and refuse truncation, signs, suffixes and overflow.
+priv fn unsigned_text(b:u64) -> u64 needs { Com, std.Unsafe } {
+    if b == 0 { return INVALID }
+    let n = Com.len(b).to_u64()
+    if n == 0 || n > 20 { return INVALID }
+    let chars = std.ffi.Ptr.from_raw<u16>(b)
+    let value:u64 = 0
+    for i in 0..n {
+        let code = chars.read_at(i).to_u64()
+        if code < 48 || code > 57 { return INVALID }
+        let digit = code - 48
+        if value > (std.u64.MAX - digit)/10 { return INVALID }
+        value = value*10 + digit
+    }
+    value
+}
+
+priv fn number(v:Variant,kind:u32) -> u64 needs { Com, std.Unsafe } {
+    if kind == 21 && v.vt == 8 { return unsigned_text(v.data) }
+    if kind == 21 && v.vt == 21 { return v.data }
+    if kind == 19 && (v.vt == 3 || v.vt == 19) { return v.data % 4294967296 }
+    INVALID
+}
+
+priv fn set_input(args:u64,key:str,arg:u64,kind:u32) -> bool needs { Com, std.Unsafe } {
+    if args == 0 || (kind != 19 && kind != 21) || (kind == 19 && arg > 4294967295) { return false }
+    let name = bstr(key)
+    if name == 0 { return false }
+    defer Com.free(name)
+    let v = Variant { vt:3, data:arg }
+    if kind == 21 {
+        v.vt = 8
+        v.data = bstr("$arg")
+        if v.data == 0 { return false }
+    }
+    defer { let _ = Com.clear(mut v) }
+    if Com.put(slot(args,5),args,name,0,v,0) != 0 { return false }
+    // Inspect the actual parameter object before handing it to the provider.
+    let back = Variant {}
+    let type_id = Word {}
+    defer { let _ = Com.clear(mut back) }
+    property(args,key,mut back,mut type_id) == 0 && type_id.value == kind && number(back,kind) == arg
+}
+
+priv fn read_output(output:u64,op:Method) -> u64 needs { Com, std.Unsafe } {
+    if output == 0 { return INVALID }
+    let ret = Variant {}
+    let kind = Word {}
+    defer { let _ = Com.clear(mut ret) }
+    let status = property(output,"ReturnValue",mut ret,mut kind)
+    // Some WMI bindings synthesize a bool. This BIOS can omit it entirely.
+    if status != -2147217406 && (status != 0 || kind.value != 11 || ret.vt != 11 || ret.data % 65536 != 65535) { return INVALID }
+    let out = Variant {}
+    defer { let _ = Com.clear(mut out) }
+    if property(output,"gmOutput",mut out,mut kind) != 0 { return INVALID }
+    if kind.value != output_kind(op) { return INVALID }
+    number(out,kind.value)
+}
+
+priv fn parameters(cls:u64,name:u64,op:Method) -> u64 needs { Com, std.Unsafe } {
+    if cls == 0 || name == 0 { return 0 }
+    let sig = Ref {}
+    let response = Ref {}
+    let hr = Com.signature(slot(cls,19),cls,name,0,mut sig,mut response)
+    defer release(sig.value)
+    defer release(response.value)
+    if hr != 0 || sig.value == 0 || response.value == 0 { return 0 }
+    let initial = Variant {}
+    let kind = Word {}
+    defer { let _ = Com.clear(mut initial) }
+    if property(response.value,"gmOutput",mut initial,mut kind) != 0 || kind.value != output_kind(op) { return 0 }
+    instance(sig.value)
+}
+
+priv fn param_kind(args:u64) -> u32 needs { Com, std.Unsafe } {
+    let initial = Variant {}
+    let kind = Word {}
+    defer { let _ = Com.clear(mut initial) }
+    if property(args,"gmInput",mut initial,mut kind) != 0 { return 0 }
+    kind.value
+}
+
+priv fn schema_valid(cls:u64) -> bool needs { Com, std.Unsafe } {
+    let methods:[Method;7] = [.ReadMode,.ReadFans,.ReadSpeed,.ReadSensor,.SetMode,.SetFans,.SetSpeed]
+    for op in methods {
+        let name = bstr(method_name(op))
+        defer Com.free(name)
+        let args = parameters(cls,name,op)
+        if args == 0 { return false }
+        defer release(args)
+        let kind = param_kind(args)
+        if kind != input_kind(op) { return false }
+    }
+    true
+}
+
+priv fn input_kind(op:Method) -> u32 { if is_write(op) { 21 } else { 19 } }
+priv fn output_kind(op:Method) -> u32 { if is_write(op) { 19 } else { 21 } }
+
+// ExecMethod in semisynchronous mode. Timeout is a failure, not an ack.
+// The original 4 s limit is per driver request. There is no direct EC access.
+priv fn exchange(s:Session,op:Method,arg:u64) -> u64 needs { Com, std.Unsafe } {
+    if !permitted(op,arg) || s.svc == 0 || s.cls == 0 || s.path == 0 { return INVALID }
+    let name = bstr(method_name(op))
+    if name == 0 { return INVALID }
+    defer Com.free(name)
+    let args = parameters(s.cls,name,op)
+    if args == 0 { return INVALID }
+    defer release(args)
+    let kind = param_kind(args)
+    if kind != input_kind(op) || !set_input(args,"gmInput",arg,kind) { return INVALID }
+    let pending = Ref {}
+    let code = Com.invoke(slot(s.svc,24),s.svc,s.path,name,16,0,args,0,mut pending)
+    defer release(pending.value)
+    if code != 0 || pending.value == 0 { return if is_write(op) { UNCERTAIN } else { INVALID } }
+    let result = Ref {}
+    let hr = Com.result(slot(pending.value,3),pending.value,4000,mut result)
+    defer release(result.value)
+    if hr != 0 || result.value == 0 { return if is_write(op) { UNCERTAIN } else { INVALID } }
+    let value = read_output(result.value,op)
+    if is_write(op) && value == INVALID { UNCERTAIN } else { value }
+}
+
+priv layer Acer(s:Session): Firmware needs { Com, std.Unsafe, Os } {
+    fn transact(op:Method,arg:u64) -> u64 { exchange(s,op,arg) }
+    fn supply() -> Supply { system_supply() }
+    fn conflict() -> bool { competing_process() }
+    fn delay(ms:u32) { Os.sleep(ms) }
+    fn clock_ms() -> u64 { Os.now() }
+}
+
+test "native BSTR and VARIANT conversions never silently truncate" {
+    provide { std.Unsafe } {
+        provide { Com } {
+            let b = bstr("18446744073709551614")
+            defer Com.free(b)
+            assert unsigned_text(b) == std.u64.MAX-1
+            let over = bstr("18446744073709551616")
+            defer Com.free(over)
+            assert unsigned_text(over) == INVALID
+            let garbage = bstr("15000x")
+            defer Com.free(garbage)
+            assert unsigned_text(garbage) == INVALID
+            assert number(Variant { vt:3,data:0xF0F0F0F0 },19) == 0xF0F0F0F0
+            assert number(Variant { vt:0,data:0 },19) == INVALID
+        }
+    }
+}

@@ -26,6 +26,9 @@
   <a href="docs/TalonSense.mp4">22-second video</a> · <a href="docs/panel.png">Still image</a>
 </p>
 
+> [!NOTE]
+> The [native BLOOD edition](TalonSense.Blood/README.md) is available for source review. Its fan and power writes have offline coverage only. The build instructions and hardware results below cover the original C# edition.
+
 ## What it does
 
 | Control | What changes |

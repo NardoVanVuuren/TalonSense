@@ -1,0 +1,152 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+priv const MINT:u32 = 0xff64f1ce
+priv const AZURE:u32 = 0xff88bdff
+priv const PAPER:u32 = 0xfff2f6fb
+priv const TEXT:u32 = 0xffcad3e1
+priv const MUTED:u32 = 0xff9baabb
+priv const FAINT:u32 = 0xff737f90
+priv const AMBER:u32 = 0xffffba72
+priv const TAU:f64 = 6.283185307179586
+
+priv fn alpha(color:u32,a:u32) -> u32 { (color & 0xffffff) | (a << 24) }
+
+priv fn orbit(x:f64,y:f64,r:f64,t:f64) -> Pt {
+    point(x+r*std.f64.cos(t),y+r*std.f64.sin(t))
+}
+
+priv fn rotated(x:f64,y:f64,u:f64,v:f64,t:f64,k:f64) -> Pt {
+    let a = std.f64.cos(t)*k
+    let b = std.f64.sin(t)*k
+    point(x+u*a-v*b,y+v*a+u*b)
+}
+
+// The three hooked blades of the original mark, rebuilt as vector paths.
+priv fn brand(c:Canvas,x:f64,y:f64,size:f64,phase:f64,tint:u32) needs { Gdi } {
+    let k = size/186.0
+    for i in 0..3 {
+        let t = phase+i.to_f64()*TAU/3.0
+        let a = rotated(x,y,-33.0,-27.0,t,k)
+        let b = rotated(x,y,43.0,-84.0,t,k)
+        let d = rotated(x,y,81.0,-40.0,t,k)
+        let e = rotated(x,y,1.0,-14.0,t,k)
+        let f = rotated(x,y,-10.0,-7.0,t,k)
+        let _ = Gdi.reset(c.path)
+        cubic(c,a,rotated(x,y,-37.0,-68.0,t,k),rotated(x,y,4.0,-98.0,t,k),b)
+        cubic(c,b,rotated(x,y,67.0,-76.0,t,k),rotated(x,y,81.0,-57.0,t,k),d)
+        cubic(c,d,rotated(x,y,64.0,-69.0,t,k),rotated(x,y,10.0,-56.0,t,k),e)
+        cubic(c,e,rotated(x,y,-4.0,-13.0,t,k),rotated(x,y,-7.0,-11.0,t,k),f)
+        cubic(c,f,rotated(x,y,-14.0,-16.0,t,k),rotated(x,y,-23.0,-24.0,t,k),a)
+        stop_path(c,tint,0,0.0)
+    }
+}
+
+// Both sides share an air stream. Each curve has a separate depth and phase.
+priv fn airstream(c:Canvas,t:f64) needs { Gdi } {
+    for i in 0..28 {
+        let z = i.to_f64()/27.0
+        let v = z*2.0-1.0
+        let wave = std.f64.sin(t*1.1+z*2.9)
+        let a = 170.0+v*18.0+wave*12.0
+        let b = 167.0-v*20.0+wave*14.0
+        let m = 181.0+v*14.0+wave*19.0
+        let up = 61.0+v*12.0+10.0*std.f64.sin(t+z*3.1)
+        let down = 294.0+v*15.0+9.0*std.f64.cos(t+z*3.2)
+        let f = if i%7 == 1 { 73 } else { 28 }
+        curve(c,point(-5.0,a),point(105.0,down),point(142.0,up),point(256.0,m),alpha(MINT,f),0.9)
+        curve(c,point(256.0,m),point(370.0,2.0*m-up),point(407.0,2.0*m-down),point(517.0,b),alpha(AZURE,f),0.9)
+        if i%2 == 0 {
+            curve(c,point(-5.0,211.0+v*39.0),point(123.0,29.0),point(156.0,297.0+v*24.0),point(256.0,166.0+9.0*v-wave*16.0),0x2852fed3,0.7)
+            curve(c,point(256.0,166.0+9.0*v-wave*16.0),point(356.0,35.0+v*12.0),point(389.0,303.0),point(517.0,132.0+v*39.0),0x287bb3ff,0.7)
+        }
+    }
+}
+
+priv fn corona(c:Canvas,x:f64,y:f64,tint:u32) needs { Gdi } {
+    for i in 0..16 {
+        let r = 133.0-3.5*i.to_f64()
+        disc(c,x,y,r,alpha(tint,1+i.to_u32()/3))
+    }
+}
+
+priv fn blades(c:Canvas,x:f64,y:f64,phase:f64,tint:u32) needs { Gdi } {
+    let n:f64 = 34.0
+    for i in 0..34 {
+        let t = phase+i.to_f64()*TAU/n
+        let a = orbit(x,y,45.0,t)
+        let b = orbit(x,y,74.0,t+0.32)
+        let d = orbit(x,y,73.8,t+0.46)
+        let e = orbit(x,y,45.0,t+0.145)
+        let p1 = orbit(x,y,55.0,t+0.03)
+        let p2 = orbit(x,y,66.0,t+0.145)
+        let _ = Gdi.reset(c.path)
+        cubic(c,a,p1,p2,b)
+        let _ = Gdi.segment(c.path,b.x,b.y,d.x,d.y)
+        cubic(c,d,orbit(x,y,61.0,t+0.21),orbit(x,y,54.0,t+0.18),e)
+        let _ = Gdi.finish(c.path)
+        let light = (0.5+0.5*std.f64.cos(t*2.0-0.35))
+        let gleam = (50.0+light*116.0).to_u32()
+        fade(c,a,b,0xff0e1724,alpha(tint,gleam))
+        curve(c,a,p1,p2,b,alpha(tint,gleam),0.95)
+    }
+}
+
+priv fn dial(c:Canvas,x:f64,phase:f64,level:f64,temp:u8,rpm:u16,live:bool,cpu:bool) needs { Gdi } {
+    let y:f64 = 167.0
+    let tint = if cpu { MINT } else { AZURE }
+    let hot = if cpu { temp >= 97 } else { temp >= 88 }
+    let status = if hot && live { AMBER } else { tint }
+    let name = if cpu { "CPU" } else { "GPU" }
+    disc(c,x,y+5.0,84.0,0x78000000)
+    disc(c,x,y,83.0,0xff111922)
+    arc(c,x,y,82.0,0.0,360.0,0xff364251,1.0)
+    arc(c,x,y,80.0,0.0,360.0,0xff05080d,2.7)
+    arc(c,x,y,78.0,203.0,123.0,0x80748698,1.0)
+    disc(c,x,y,76.0,0xff05090f)
+    blades(c,x,y,phase,tint)
+    arc(c,x,y,75.0,0.0,360.0,alpha(tint,102),0.9)
+    arc(c,x,y,53.5,0.0,360.0,0x7d000409,4.0)
+    disc(c,x,y,52.0,0xff0b1018)
+    arc(c,x,y,51.0,0.0,360.0,0xff364251,1.4)
+    rounded(c,x-48.5,y-48.5,97.0,97.0,48.5)
+    fade(c,point(x,y-50.0),point(x,y+50.0),0xff1a2430,0xff0b0f16)
+    arc(c,x,y,48.0,198.0,144.0,0x276c869c,1.0)
+    // The outer arc displays temperature on a 0 to 120 C scale.
+    arc(c,x,y,86.0,132.0,276.0,0xff25303e,3.0)
+    for i in 0..37 {
+        let f = i.to_f64()/36.0
+        let a = (132.0+276.0*f)*TAU/360.0
+        let r = if i%3 == 0 { 96.0 } else { 93.0 }
+        let h1 = orbit(x,y,91.5,a)
+        let h2 = orbit(x,y,r,a)
+        let color = if f <= level && live { alpha(status,182) } else { 0xff495462 }
+        let _ = Gdi.line(c.g,nib(c,color,1.0),h1.x,h1.y,h2.x,h2.y)
+    }
+    if live && level > 0.0 {
+        arc(c,x,y,86.0,132.0,level*276.0,alpha(status,24),9.0)
+        arc(c,x,y,86.0,132.0,level*276.0,status,3.3)
+        let a = (132.0+276.0*level)*TAU/360.0
+        let xx = x+std.f64.cos(a)*86.0
+        let yy = y+std.f64.sin(a)*86.0
+        disc(c,xx,yy,6.5,alpha(status,54))
+        disc(c,xx,yy,3.3,status)
+        disc(c,xx,yy,2.0,PAPER)
+    }
+    label(c,x-46.0,y-18.0,92.0,name,c.tag,tint,1)
+    let degrees = if !live || temp == 0 { "--" } else { "$temp~C" }
+    label(c,x-50.0,y+8.0,100.0,degrees,c.reading,PAPER,1)
+    let speed = if live { rpm_label(rpm) } else { "--" }
+    brand(c,x-48.0,271.0,16.0,phase,tint)
+    label(c,x-37.0,270.0,53.0,speed,c.value,PAPER,2)
+    label(c,x+19.0,271.0,39.0,"RPM",c.tag,MUTED,0)
+}
+
+priv fn rpm_label(rpm:u16) -> str {
+    if rpm < 1000 { return "$rpm" }
+    let k = rpm/1000
+    let digits = rpm%1000
+    if digits < 10 { return "$k,00$digits" }
+    if digits < 100 { return "$k,0$digits" }
+    "$k,$digits"
+}

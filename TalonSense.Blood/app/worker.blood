@@ -1,0 +1,101 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+// The window passes only typed intents. A single worker owns the lock and
+// apartment for their full lifetime. UI rendering never calls a WMI method.
+priv fn serve(requests:std.sync.Channel<Command>,replies:std.sync.Channel<Reply>) -> Notice needs { Firmware } {
+    let control = Controller {}
+    while true {
+        let cmd = Command {}
+        if control.owns && !control.recovery_failed {
+            // The UI thread can be inside a modal Windows loop (e.g. the tray menu).
+            // Listen for power loss here even if the window cannot dispatch messages.
+            let incoming = requests.try_recv()
+            if incoming is .Ok(queued) { cmd = queued }
+            else if requests.is_closed() { break }
+            else {
+                let event = watch_power(mut control)
+                if event.power_event && replies.send(event) is .Err(_) { break }
+                if !event.power_event { Firmware.delay(125) }
+                continue
+            }
+        } else {
+            let incoming = try requests.recv()
+            if incoming is .Ok(queued) { cmd = queued } else { break }
+        }
+        let response = execute(mut control,cmd)
+        if replies.send(response) is .Err(_) { break }
+        if response.ended { return .Ok }
+    }
+    // If the window disappears outside normal Quit, make one bounded recovery.
+    if control.owns && (control.recovery_failed || !restore(mut control)) { return .AutoFailed }
+    .Ok
+}
+
+// Read Windows power only. An unattended failure is reported once, and
+// ordinary requests remain locked until the user explicitly retries Auto.
+priv fn watch_power(mut control:Controller) -> Reply needs { Firmware } {
+    if !control.owns || control.recovery_failed { return Reply {} }
+    let charge = Firmware.supply()
+    if ready(charge) { return Reply {} }
+    let result:Notice = if restore(mut control) { .Disconnected } else { .AutoFailed }
+    Reply { notice:result,owns:control.owns,supply:charge,power_event:true }
+}
+
+priv fn identify(loc:u64) -> bool needs { Com, std.Unsafe } {
+    let sys = services(loc,"ROOT\\CIMV2")
+    if sys == 0 { return false }
+    defer release(sys)
+    verified_pc(sys)
+}
+
+priv fn device_path(row:u64,mut path:Variant) -> bool needs { Com, std.Unsafe } {
+    let kind = Word {}
+    if !equals_text(row,"__CLASS","AcerGamingFunction") { return false }
+    let active = Variant {}
+    defer { let _ = Com.clear(mut active) }
+    if property(row,"Active",mut active,mut kind) != 0 || kind.value != 11
+        || active.vt != 11 || active.data % 65536 != 65535 { return false }
+    property(row,"__RELPATH",mut path,mut kind) == 0 && path.vt == 8 && path.data != 0 && Com.len(path.data) > 0
+}
+
+@derive(Copy)
+priv struct Connection {
+    lock:u64 = 0
+    com_ready:bool = false
+    svc:u64 = 0
+    cls:u64 = 0
+    path:Variant = Variant {}
+}
+
+priv fn disconnect(mut c:Connection) needs { Com, std.Unsafe, Os } {
+    release(c.cls)
+    let _ = Com.clear(mut c.path)
+    release(c.svc)
+    if c.com_ready { Com.finish() }
+    if c.lock != 0 { unlock_controller(c.lock) }
+}
+
+priv fn connect(mut c:Connection) -> Notice needs { Com, std.Unsafe, Os } {
+    if Os.admin() == 0 { return .Admin }
+    c.lock = lock_controller()
+    if c.lock == 0 { return .Duplicate }
+    if competing_process() { return .Conflict }
+    if Com.init(0,0) < 0 { return .Unavailable }
+    c.com_ready = true
+    if Com.secure(0,-1,0,0,0,3,0,0,0) != 0 { return .Unavailable }
+    let loc = locator()
+    if loc == 0 { return .Unavailable }
+    defer release(loc)
+    if !identify(loc) { return .WrongMachine }
+    c.svc = services(loc,"ROOT\\WMI")
+    if c.svc == 0 { return .Unavailable }
+    let row = single(c.svc,"SELECT * FROM AcerGamingFunction WHERE Active=TRUE")
+    if row == 0 { return .Ambiguous }
+    defer release(row)
+    if !device_path(row,mut c.path) { return .Ambiguous }
+    c.cls = class_definition(c.svc,"AcerGamingFunction")
+    if c.cls == 0 || !schema_valid(c.cls) { return .MethodSchema }
+    if competing_process() { return .Conflict }
+    .Ok
+}

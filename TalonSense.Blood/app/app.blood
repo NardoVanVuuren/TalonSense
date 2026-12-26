@@ -1,0 +1,129 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+// No firmware calls in this module. Keep status updates, painting and input on
+// the window thread. Windows messages never contain a firmware operation.
+priv fn run_app(requests:std.sync.Channel<Command>,replies:std.sync.Channel<Reply>,tray_only:bool) -> u8 needs { Ui,Gdi,Os } {
+    if forward_existing() { return 0 }
+    let token = Ref {}
+    if Gdi.start(mut token,GdiStartup {},0) != 0 { return 20 }
+    defer Gdi.stop(token.value)
+    let area = desktop(0)
+    let icon = choose_icon()
+    let hwnd = new_window(1,1,area.right-1,area.bottom-1,icon,false)
+    if hwnd == 0 { return 21 }
+    defer { let _ = Ui.destroy(hwnd) }
+    let scale = scale_for(Ui.dpi_window(hwnd),area)
+    let c = Canvas {}
+    defer drop_canvas(c)
+    if !fit(mut c,hwnd,scale,area) { return 22 }
+    if !add_controls(hwnd) { return 24 }
+    let children = NativeControls { names:Vec.filled<str>(20,"") }
+    let fresh_before = false
+    let info = TrayIcon { hwnd,icon }
+    let tray = Ui.tray(0,info) != 0
+    defer { let _ = Ui.tray(2,info) }
+    let reveal = Ui.message(c"FanPower.PHN16S71.Reveal.1")
+    let explorer = Ui.message(c"TaskbarCreated")
+    let p = Panel { show:!tray_only || !tray,motion:animations() }
+    let last:u64 = 0
+    let draw_at:u64 = 0
+    let live_title = ""
+    let first = true
+    while !p.closed {
+        p.now = Os.now()
+        let msg = Message {}
+        let count:u64 = 0
+        while count < 96 && Ui.peek(mut msg,0,0,0,1) != 0 {
+            count += 1
+            let id = msg.id
+            if id == 18 { activate(mut p,.Exit) }
+            else if id == reveal && id != 0 { open_panel(mut p) }
+            else if id == explorer && id != 0 {
+                tray = Ui.tray(0,info) != 0
+                if !tray { open_panel(mut p) }
+            } else if id == 32769 && msg.wp == 1 {
+                let why = msg.lp%65536
+                if why == 514 {
+                    if p.visible { activate(mut p,.Hide) } else { open_panel(mut p) }
+                }
+                if why == 517 { p.menu = true }
+            } else if id == 32770 { activate(mut p,.Hide) }
+            else if id == 32771 {
+                p.refresh_at = 0
+                p.report.data.valid = false
+                p.changed = true
+            } else if id == 32772 {
+                let screen = desktop(hwnd)
+                let next_scale = scale_for(Ui.dpi_window(hwnd),screen)
+                if fit(mut c,hwnd,next_scale,screen) { scale = next_scale }
+                p.changed = true
+            } else if id == 32773 { p.changed = true }
+            else if id == 32774 { p.down = .None }
+            else if id == 32775 { p.motion = animations() }
+            else if id == 32776 { native_action(mut p,hwnd,msg.wp,msg.lp) }
+            else if id == 256 && p.visible {
+                keyboard(mut p,msg.wp,Ui.key(16) < 0,(msg.lp/1073741824)%2 == 1)
+            } else if id >= 512 && id <= 514 && p.visible {
+                pointer(hwnd,mut p,scale,id,msg.x,msg.y)
+            } else { let _ = Ui.dispatch(msg) }
+        }
+        if p.menu {
+            p.menu = false
+            popup(hwnd,mut p)
+            p.now = Os.now()
+        }
+        if p.show || (!p.visible && !tray) {
+            p.show = false
+            p.visible = true
+            p.refresh_at = 0
+            p.changed = true
+            first = true
+        }
+        dispatch_work(mut p,requests,replies)
+        if p.closed { break }
+        if !p.visible && Ui.is_shown(hwnd) != 0 {
+            let _ = Ui.show(hwnd,0)
+            p.hot = .None
+            p.down = .None
+        }
+        if p.visible && p.message_until != 0 && p.now >= p.message_until {
+            p.message_until = 0
+            p.changed = true
+        }
+        if p.visible && (p.now >= draw_at || p.changed || first) {
+            let gap = if last == 0 { 90 } else { p.now-last }
+            animate(mut p,gap)
+            if first || p.changed || fresh_before != fresh(p) {
+                let name = title_text(p)
+                if name != live_title {
+                    native_text(hwnd,name)
+                    live_title = name
+                }
+                sync_controls(mut children,hwnd,p,scale)
+                fresh_before = fresh(p)
+            }
+            surface(c,p)
+            if first {
+                let _ = Ui.show(hwnd,5)
+                let _ = Ui.activate(hwnd)
+                first = false
+            }
+            if !present(c,hwnd) && Ui.valid(hwnd) == 0 { return 23 }
+            p.changed = false
+            last = p.now
+            let interval:u64 = if !p.motion || p.report.ended { 500 }
+                else if battery(p) { 80 } else { 34 }
+            draw_at = last+interval
+        }
+        let now = Os.now()
+        let wait:u32 = if p.pending && !p.busy { 1 } else if p.show { 1 }
+            else if !p.visible && !p.busy { 1000 }
+            else if !p.visible { 35 }
+            else if draw_at <= now { 1 }
+            else if p.busy && draw_at-now > 35 { 35 }
+            else { (draw_at-now).to_u32() }
+        let _ = Ui.wait(0,0,0,wait,0x04FF)
+    }
+    0
+}

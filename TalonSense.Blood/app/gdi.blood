@@ -1,0 +1,67 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+// Windows GDI+ flat API. Drawing uses logical pixels. The DIB is native DPI.
+@repr(C) @derive(Copy)
+priv struct GdiStartup {
+    version:u32 = 1
+    pad:u32 = 0
+    callback:u64 = 0
+    thread:i32 = 0
+    codecs:i32 = 1
+}
+
+@repr(C) @derive(Copy)
+priv struct Pt { x:f32, y:f32 }
+
+@repr(C) @derive(Copy)
+priv struct BoxF { x:f32, y:f32, w:f32, h:f32 }
+
+priv extern service Gdi {
+    fn start(mut token:Ref,opts:GdiStartup,output:u64) -> i32 = "GdiplusStartup"
+    fn stop(token:u64) = "GdiplusShutdown"
+    fn open(dc:u64,mut handle:Ref) -> i32 = "GdipCreateFromHDC"
+    fn close(g:u64) -> i32 = "GdipDeleteGraphics"
+    fn clear(g:u64,color:u32) -> i32 = "GdipGraphicsClear"
+    fn smooth(g:u64,mode:i32) -> i32 = "GdipSetSmoothingMode"
+    fn hint(g:u64,mode:i32) -> i32 = "GdipSetTextRenderingHint"
+    fn scale(g:u64,x:f32,y:f32,order:i32) -> i32 = "GdipScaleWorldTransform"
+    fn flush(g:u64,mode:i32) -> i32 = "GdipFlush"
+    fn brush(color:u32,mut handle:Ref) -> i32 = "GdipCreateSolidFill"
+    fn tint(brush:u64,color:u32) -> i32 = "GdipSetSolidFillColor"
+    fn gradient(a:Pt,b:Pt,top:u32,base:u32,wrap:i32,mut handle:Ref) -> i32 = "GdipCreateLineBrush"
+    fn drop_brush(brush:u64) -> i32 = "GdipDeleteBrush"
+    fn pen(color:u32,width:f32,units:i32,mut handle:Ref) -> i32 = "GdipCreatePen1"
+    fn width(pen:u64,width:f32) -> i32 = "GdipSetPenWidth"
+    fn color(pen:u64,color:u32) -> i32 = "GdipSetPenColor"
+    fn caps(pen:u64,start:i32,end:i32,dash:i32) -> i32 = "GdipSetPenLineCap197819"
+    fn drop_pen(pen:u64) -> i32 = "GdipDeletePen"
+    fn line(g:u64,pen:u64,x:f32,y:f32,b:f32,c:f32) -> i32 = "GdipDrawLine"
+    fn arc(g:u64,pen:u64,x:f32,y:f32,w:f32,h:f32,angle:f32,sweep:f32) -> i32 = "GdipDrawArc"
+    fn curve(g:u64,pen:u64,x:f32,y:f32,b:f32,c:f32,d:f32,e:f32,f:f32,h:f32) -> i32 = "GdipDrawBezier"
+    fn circle(g:u64,brush:u64,x:f32,y:f32,w:f32,h:f32) -> i32 = "GdipFillEllipse"
+    fn path(mode:i32,mut handle:Ref) -> i32 = "GdipCreatePath"
+    fn reset(path:u64) -> i32 = "GdipResetPath"
+    fn bend(path:u64,x:f32,y:f32,w:f32,h:f32,angle:f32,sweep:f32) -> i32 = "GdipAddPathArc"
+    fn segment(path:u64,x:f32,y:f32,b:f32,c:f32) -> i32 = "GdipAddPathLine"
+    fn cubic(path:u64,x:f32,y:f32,b:f32,c:f32,d:f32,e:f32,f:f32,h:f32) -> i32 = "GdipAddPathBezier"
+    fn finish(path:u64) -> i32 = "GdipClosePathFigure"
+    fn fill(g:u64,brush:u64,path:u64) -> i32 = "GdipFillPath"
+    fn stroke(g:u64,pen:u64,path:u64) -> i32 = "GdipDrawPath"
+    fn drop_path(path:u64) -> i32 = "GdipDeletePath"
+    fn family(@ptr name:[u16],collection:u64,mut handle:Ref) -> i32 = "GdipCreateFontFamilyFromName"
+    fn font(family:u64,size:f32,style:i32,unit:i32,mut handle:Ref) -> i32 = "GdipCreateFont"
+    fn drop_font(font:u64) -> i32 = "GdipDeleteFont"
+    fn drop_family(family:u64) -> i32 = "GdipDeleteFontFamily"
+    fn format(flags:i32,lang:u16,mut handle:Ref) -> i32 = "GdipCreateStringFormat"
+    fn align(fmt:u64,align:i32) -> i32 = "GdipSetStringFormatAlign"
+    fn valign(fmt:u64,align:i32) -> i32 = "GdipSetStringFormatLineAlign"
+    fn drop_fmt(fmt:u64) -> i32 = "GdipDeleteStringFormat"
+    fn text(g:u64,@ptr text:[u16],len:i32,font:u64,rect:BoxF,fmt:u64,brush:u64) -> i32 = "GdipDrawString"
+}
+
+test "Windows x64 GDI+ startup, geometry and font layout" {
+    assert std.mem.size_of<GdiStartup>() == 24
+    assert std.mem.size_of<Pt>() == 8
+    assert std.mem.size_of<BoxF>() == 16
+}

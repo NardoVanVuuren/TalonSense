@@ -1,0 +1,161 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+// Wire numbers, selectors, and allowed dual-fan combinations from Control.cs.
+// No raw selector, method or payload is accepted from the window or command line.
+priv const QUIET:u64 = 0
+priv const BALANCED:u64 = 1
+priv const DEFAULT_MODE:u64 = 2
+priv const PERFORMANCE:u64 = 4
+priv const TURBO:u64 = 5
+priv const ECO:u64 = 6
+priv const AUTO:u64 = 0x41
+priv const MAX_FANS:u64 = 0x82
+priv const BOOST:u64 = 0xC3
+priv const INVALID:u64 = std.u64.MAX
+priv const UNCERTAIN:u64 = std.u64.MAX-1
+
+@derive(Copy, Eq)
+priv enum Method { ReadMode, ReadFans, ReadSpeed, ReadSensor, SetMode, SetFans, SetSpeed }
+
+priv fn method_name(op:Method) -> str {
+    match op {
+        .ReadMode => "GetGamingMiscSetting",
+        .ReadFans => "GetGamingFanBehavior",
+        .ReadSpeed => "GetGamingFanSpeed",
+        .ReadSensor => "GetGamingSysInfo",
+        .SetMode => "SetGamingMiscSetting",
+        .SetFans => "SetGamingFanBehavior",
+        .SetSpeed => "SetGamingFanSpeed",
+    }
+}
+
+priv fn is_write(op:Method) -> bool {
+    op == .SetMode || op == .SetFans || op == .SetSpeed
+}
+
+priv fn speed_ok(n:u64) -> bool { n >= 25 && n <= 95 }
+priv fn advanced(m:u64) -> bool { m == QUIET || m == PERFORMANCE || m == TURBO }
+priv fn writable_mode(m:u64) -> bool { m == ECO || m == BALANCED || advanced(m) }
+priv fn fan_ok(m:u64) -> bool { m == AUTO || m == MAX_FANS || m == BOOST }
+
+priv fn permitted(op:Method, arg:u64) -> bool {
+    match op {
+        .ReadMode => arg == 11,
+        .ReadFans => arg == 9,
+        .ReadSpeed => arg == 1 || arg == 4,
+        .ReadSensor => arg == 0x101 || arg == 0x201 || arg == 0xA01 || arg == 0x601,
+        .SetMode => arg % 256 == 11 && writable_mode(arg / 256),
+        .SetFans => arg == 0x410009 || arg == 0x820009 || arg == 0xC30009,
+        .SetSpeed => (arg % 256 == 1 || arg % 256 == 4) && speed_ok(arg / 256),
+    }
+}
+
+priv fn decoded(op:Method,arg:u64,raw:u64) -> u64 {
+    if !permitted(op,arg) || is_write(op) || raw % 256 != 0 { return INVALID }
+    let n = raw / 256
+    let ok = match op {
+        .ReadMode => writable_mode(n) || n == DEFAULT_MODE,
+        .ReadFans => fan_ok(n),
+        .ReadSpeed => n <= 100,
+        .ReadSensor => if arg == 0x101 || arg == 0xA01 { n <= 120 } else { n <= 12000 },
+        _ => false,
+    }
+    if ok { n } else { INVALID }
+}
+
+@derive(Copy)
+priv struct Supply {
+    known:bool = false
+    ac:bool = false
+    charge:u64 = 255
+}
+
+priv fn ready(s:Supply) -> bool {
+    s.known && s.ac && s.charge >= 40 && s.charge <= 100
+}
+
+priv fn selectable(m:u64,s:Supply) -> bool {
+    s.known && (m == BALANCED || (m == ECO && !s.ac) || (advanced(m) && ready(s)))
+}
+
+priv fn cool(cpu:u64,gpu:u64) -> bool { cpu > 0 && cpu < 97 && gpu > 0 && gpu < 88 }
+
+priv service Firmware {
+    fn transact(op:Method,arg:u64) -> u64
+    fn supply() -> Supply
+    fn conflict() -> bool
+    fn delay(ms:u32)
+    fn clock_ms() -> u64
+}
+
+@derive(Copy, Eq)
+priv enum Intent { Refresh, Power, Automatic, Boost, Max, Quit, SupplyChange }
+
+@derive(Copy)
+priv struct Command {
+    intent:Intent = .Refresh
+    mode:u64 = DEFAULT_MODE
+    cpu:u64 = 0
+    gpu:u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Notice {
+    Ok, Admin, Duplicate, Unavailable, WrongMachine, Ambiguous, Conflict, ReadFailed,
+    Invalid, PowerRequired, Hot, ProfileRestored, ProfileRecoveryFailed, AutoRestored,
+    AutoFailed, Disconnected, NotReady, MethodSchema, SessionLost,
+}
+
+@derive(Copy)
+priv struct Readings {
+    valid:bool = false
+    profile:u8 = 255
+    fans:u8 = 0
+    cpu_temp:u8 = 0
+    gpu_temp:u8 = 0
+    cpu_rpm:u16 = 0
+    gpu_rpm:u16 = 0
+    cpu_boost:u8 = 0
+    gpu_boost:u8 = 0
+}
+
+@derive(Copy)
+priv struct Reply {
+    data:Readings = Readings {}
+    supply:Supply = Supply {}
+    notice:Notice = .NotReady
+    owns:bool = false
+    ended:bool = false
+    sampled_at:u64 = 0
+    power_event:bool = false
+}
+
+priv fn get_value(op:Method,arg:u64) -> u64 needs { Firmware } {
+    if is_write(op) || !permitted(op,arg) { return INVALID }
+    decoded(op,arg,Firmware.transact(op,arg))
+}
+
+priv fn request(op:Method,arg:u64) -> u64 needs { Firmware } {
+    if !is_write(op) || !permitted(op,arg) { return INVALID }
+    Firmware.transact(op,arg)
+}
+
+priv fn snapshot() -> Readings needs { Firmware } {
+    let mode = get_value(.ReadMode,11)
+    if mode == INVALID { return Readings {} }
+    let fans = get_value(.ReadFans,9)
+    if fans == INVALID { return Readings {} }
+    let cpu = get_value(.ReadSensor,0x101)
+    let cpu_rpm = get_value(.ReadSensor,0x201)
+    let gpu = get_value(.ReadSensor,0xA01)
+    let gpu_rpm = get_value(.ReadSensor,0x601)
+    if cpu == INVALID || gpu == INVALID || cpu_rpm == INVALID || gpu_rpm == INVALID { return Readings {} }
+    let c = if fans == BOOST { get_value(.ReadSpeed,1) } else { 0 }
+    let g = if fans == BOOST { get_value(.ReadSpeed,4) } else { 0 }
+    if c == INVALID || g == INVALID { return Readings {} }
+    Readings {
+        valid:true, profile:mode.to_u8(), fans:fans.to_u8(), cpu_temp:cpu.to_u8(), gpu_temp:gpu.to_u8(),
+        cpu_rpm:cpu_rpm.to_u16(), gpu_rpm:gpu_rpm.to_u16(), cpu_boost:c.to_u8(), gpu_boost:g.to_u8(),
+    }
+}

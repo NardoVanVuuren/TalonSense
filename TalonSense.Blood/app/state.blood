@@ -1,0 +1,132 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+// One queued action may follow a periodic read. Power events and tray recovery
+// have priority. A stale or failed snapshot can never authorize a queued change.
+priv fn valid_queued(p:Panel,cmd:Command) -> bool {
+    if p.report.ended { return false }
+    if cmd.intent == .Automatic || cmd.intent == .Quit { return true }
+    if cmd.intent == .Refresh || cmd.intent == .SupplyChange { return true }
+    if !fresh(p) || p.latest == .AutoFailed { return false }
+    eligible_command(cmd,p.report.supply,p.report.data)
+}
+
+priv fn received(mut p:Panel,r:Reply) {
+    let prior = p.latest
+    if !r.power_event { p.busy = false }
+    p.changed = true
+    p.refresh_at = p.now+REFRESH_MS
+    p.report = r
+    if r.ended {
+        p.latest = r.notice
+        p.closed = r.notice == .Ok
+        p.show = !p.closed
+        p.wants_quit = false
+        p.pending = false
+        return
+    }
+    if !r.power_event && p.sent == .Quit { p.wants_quit = false }
+    if !r.power_event && p.sent == .Automatic && p.wants_quit {
+        p.wants_quit = false
+        if r.notice == .Ok { enqueue(mut p,Command { intent:.Quit }) }
+        else { p.show = true }
+    }
+    if r.data.valid { p.known = r.sampled_at }
+    if r.notice != .Ok {
+        p.latest = r.notice
+        p.message_until = p.now+6500
+        if (r.notice == .AutoFailed && prior != .AutoFailed) || r.notice == .ProfileRecoveryFailed || r.notice == .AutoRestored || r.notice == .ProfileRestored {
+            p.show = true
+            p.editor = false
+        }
+    } else if p.sent != .Refresh && p.sent != .SupplyChange {
+        p.latest = .Ok
+        p.message_until = p.now+2600
+    } else if p.latest == .NotReady || p.latest == .ReadFailed || p.now >= p.message_until {
+        if p.latest != .AutoFailed || !r.owns { p.latest = .Ok }
+    }
+    if p.pending && !valid_queued(p,p.next) {
+        p.pending = false
+        if r.notice == .Ok {
+            p.latest = if !fresh(p) { .ReadFailed } else if ready(r.supply) { .Hot } else { .PowerRequired }
+            p.message_until = p.now+4800
+        }
+    }
+    if p.focus != .None && !shown(p,p.focus) { p.focus = .None }
+}
+
+priv fn dispatch_work(mut p:Panel,requests:std.sync.Channel<Command>,replies:std.sync.Channel<Reply>) {
+    if p.report.ended { return }
+    let item = replies.try_recv()
+    if item is .Ok(report) { received(mut p,report) }
+    else if replies.is_closed() {
+        received(mut p,Reply { ended:true,notice:.SessionLost })
+    }
+    if p.report.ended || p.busy { return }
+    if p.pending && !valid_queued(p,p.next) {
+        // A modal menu or window move can outlast the report behind a click.
+        p.pending = false
+        p.changed = true
+        p.refresh_at = 0
+    }
+    if !p.pending && (!p.visible || p.now < p.refresh_at) { return }
+    let cmd = if p.pending { p.next } else { Command {} }
+    if requests.try_send(cmd) is .Ok(_) {
+        p.sent = cmd.intent
+        p.pending = false
+        p.busy = true
+        p.changed = true
+    }
+}
+
+priv fn tab_focus(mut p:Panel,back:bool) {
+    let order = control_order()
+    let start:u64 = if back { 0 } else { 18 }
+    for i in 0..19 { if order[i] == p.focus { start = i } }
+    for i in 1..20 {
+        let index = if back { (start+19-i)%19 } else { (start+i)%19 }
+        let key = order[index]
+        if shown(p,key) && enabled(p,key) {
+            p.focus = key
+            p.changed = true
+            return
+        }
+    }
+}
+
+priv fn keyboard(mut p:Panel,key:u64,shift:bool,repeat:bool) {
+    if key == 9 { tab_focus(mut p,shift) }
+    if key == 27 && !repeat {
+        if p.editor { activate(mut p,.Cancel) }
+        else { activate(mut p,.Hide) }
+    }
+    if (key == 13 || key == 32) && !repeat && shown(p,p.focus) {
+        let selected = p.focus
+        activate(mut p,selected)
+    }
+    if !p.editor { return }
+    let left = key == 37 || key == 40
+    let right = key == 38 || key == 39
+    if !left && !right { return }
+    if p.focus == .CpuTrack { activate(mut p,if left { .CpuMinus } else { .CpuPlus }) }
+    if p.focus == .GpuTrack { activate(mut p,if left { .GpuMinus } else { .GpuPlus }) }
+}
+
+priv fn animate(mut p:Panel,elapsed:u64) {
+    let s = if elapsed > 90 { 0.09 } else { elapsed.to_f64()/1000.0 }
+    let d = p.report.data
+    let blend = if !p.motion || s > 0.08 { 1.0 } else { s*12.0 }
+    p.reveal += (1.0-p.reveal)*blend
+    p.cpu_arc += (d.cpu_temp.to_f64()/120.0-p.cpu_arc)*blend
+    p.gpu_arc += (d.gpu_temp.to_f64()/120.0-p.gpu_arc)*blend
+    if p.motion {
+        p.pulse += s
+        // Cap visual spin below the blade aliasing threshold. No invented idle RPM.
+        if fresh(p) {
+            let left = d.cpu_rpm.to_f64()
+            let right = d.gpu_rpm.to_f64()
+            p.cpu_phase += s*left/(1800.0+left)*1.68
+            p.gpu_phase += s*right/(1800.0+right)*1.68
+        }
+    }
+}

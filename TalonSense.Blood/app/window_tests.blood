@@ -1,0 +1,113 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+// No firmware or tray registration. Exercise the actual owner-drawn Win32
+// controls in a non-activating test window outside the desktop.
+priv fn named(hwnd:u64,expected:str) -> bool needs { Ui } {
+    let buf = Vec.filled<u16>(256,0)
+    let n = Ui.name(hwnd,mut buf.view_of_mut(),256)
+    if n < 0 || n.to_u64() != expected.len() { return false }
+    for i in 0..expected.len() { if buf[i] != expected.byte(i).to_u16() { return false } }
+    true
+}
+
+priv fn invoke_button(hwnd:u64,child:u64,mut p:Panel) -> bool needs { Ui } {
+    let _ = Ui.send(child,0xF5,0,0)
+    let evt = Message {}
+    if Ui.peek(mut evt,hwnd,32776,32776,1) == 0 { return false }
+    native_action(mut p,hwnd,evt.wp,evt.lp)
+    evt.lp == child
+}
+
+test "Win32 buttons expose state and route only a visible Apply action to the queue" {
+    provide { Ui } {
+        let hwnd = new_window(768,804,-30000,-30000,0,true)
+        assert hwnd != 0
+        defer { let _ = Ui.destroy(hwnd) }
+        provide { Gdi } {
+            let token = Ref {}
+            assert Gdi.start(mut token,GdiStartup {},0) == 0
+            defer Gdi.stop(token.value)
+            for s in [1.0f64,1.5,2.0] { render_check(hwnd,s) }
+        }
+        assert add_controls(hwnd)
+        let c = NativeControls { names:Vec.filled<str>(20,"") }
+        let p = ready_panel()
+        sync_controls(mut c,hwnd,p,1.5)
+        let _ = Ui.show(hwnd,8)
+        let auto = Ui.child(hwnd,4105)
+        let boost_button = Ui.child(hwnd,4106)
+        let apply_button = Ui.child(hwnd,4115)
+        assert named(auto,"Automatic cooling selected")
+        assert named(boost_button,"Edit fan boost")
+        assert Ui.is_shown(boost_button) != 0 && Ui.is_shown(apply_button) == 0
+        native_action(mut p,hwnd,4115,apply_button)
+        assert !p.pending
+        assert invoke_button(hwnd,boost_button,mut p)
+        assert p.editor && !p.pending
+        sync_controls(mut c,hwnd,p,1.5)
+        assert Ui.is_shown(boost_button) == 0 && Ui.is_shown(apply_button) != 0
+        assert named(Ui.child(hwnd,4108),"Decrease CPU boost, 55 percent")
+        assert named(apply_button,"Apply Boost")
+        native_action(mut p,hwnd,4115,boost_button)
+        assert !p.pending
+        p.report.data.cpu_temp = 97
+        sync_controls(mut c,hwnd,p,1.5)
+        assert Ui.enabled(apply_button) == 0
+        assert Ui.enabled(auto) != 0
+        p.report.data.cpu_temp = 75
+        sync_controls(mut c,hwnd,p,1.5)
+        assert invoke_button(hwnd,apply_button,mut p)
+        assert p.pending && p.next.intent == .Boost
+    }
+}
+
+test "monitor coordinates preserve screens left of and above the primary display" {
+    assert signed_coordinate(-1) == 4294967295
+    assert signed_coordinate(-1920) == 4294965376
+    assert signed_coordinate(2000) == 2000
+}
+
+// Read a few pixels only from the canvas owned by this process. These checks
+// exercise the painter, its DPI cache and the editor without desktop captures.
+priv fn green(c:Canvas,scale:f64,x:u64,y:u64) -> u8 needs { Ui } {
+    let px = (x.to_f64()*scale).to_u64()
+    let py = (y.to_f64()*scale).to_u64()
+    assert px < c.width.to_u64() && py < c.height.to_u64()
+    let n = (py*c.width.to_u64()+px)*4
+    let pixel = Vec.filled<u8>(4,0)
+    assert Ui.copy_bytes(mut pixel.view_of_mut(),c.pixels+n,4) != 0
+    pixel[1]
+}
+
+priv fn render_check(hwnd:u64,s:f64) needs { Ui,Gdi } {
+    let c = Canvas {}
+    defer drop_canvas(c)
+    assert open_canvas(mut c,hwnd,(PANEL_W*s).to_i32(),(PANEL_H*s).to_i32(),s)
+    assert c.back_old != 0
+    let p = ready_panel()
+    animate(mut p,91)
+    surface(c,p)
+    assert Gdi.flush(c.g,1) == 0
+    assert green(c,s,34,449) > 185 && green(c,s,356,449) < 95
+    let first = Vec.filled<u8>(80,0)
+    for i in 0..80 { first[i] = green(c,s,65+i,118) }
+    animate(mut p,34)
+    surface(c,p)
+    assert Gdi.flush(c.g,1) == 0
+    let moved:u64 = 0
+    for i in 0..80 { if first[i] != green(c,s,65+i,118) { moved += 1 } }
+    assert moved > 10
+    activate(mut p,.Boost)
+    p.motion = false
+    animate(mut p,34)
+    let phase = p.cpu_phase
+    surface(c,p)
+    assert Gdi.flush(c.g,1) == 0
+    assert green(c,s,34,449) < 95 && green(c,s,356,449) > 185
+    p.report.data.gpu_temp = 88
+    animate(mut p,34)
+    assert phase == p.cpu_phase
+    surface(c,p)
+    assert Gdi.flush(c.g,1) == 0 && green(c,s,356,449) < 95
+}

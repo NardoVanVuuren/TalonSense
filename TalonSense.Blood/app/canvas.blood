@@ -1,0 +1,202 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+// One backing surface per native client size, reused between frames.
+priv struct Canvas {
+    width:i32 = 0
+    height:i32 = 0
+    dc:u64 = 0
+    g:u64 = 0
+    dib:u64 = 0
+    old:u64 = 0
+    pixels:u64 = 0
+    backdrop:u64 = 0
+    back_image:u64 = 0
+    back_old:u64 = 0
+    brush:u64 = 0
+    pen:u64 = 0
+    path:u64 = 0
+    format:u64 = 0
+    small:u64 = 0
+    tag:u64 = 0
+    regular:u64 = 0
+    button:u64 = 0
+    title:u64 = 0
+    reading:u64 = 0
+    value:u64 = 0
+}
+
+priv fn drop_canvas(c:Canvas) needs { Ui, Gdi } {
+    if c.back_old != 0 { let _ = Ui.select_obj(c.backdrop,c.back_old) }
+    if c.back_image != 0 { let _ = Ui.discard(c.back_image) }
+    if c.backdrop != 0 { let _ = Ui.delete_dc(c.backdrop) }
+    let fonts:[u64;7] = [c.small,c.tag,c.regular,c.button,c.title,c.reading,c.value]
+    for font in fonts { if font != 0 { let _ = Gdi.drop_font(font) } }
+    if c.format != 0 { let _ = Gdi.drop_fmt(c.format) }
+    if c.path != 0 { let _ = Gdi.drop_path(c.path) }
+    if c.pen != 0 { let _ = Gdi.drop_pen(c.pen) }
+    if c.brush != 0 { let _ = Gdi.drop_brush(c.brush) }
+    if c.g != 0 { let _ = Gdi.close(c.g) }
+    if c.old != 0 { let _ = Ui.select_obj(c.dc,c.old) }
+    if c.dib != 0 { let _ = Ui.discard(c.dib) }
+    if c.dc != 0 { let _ = Ui.delete_dc(c.dc) }
+}
+
+priv fn face(name:str) -> u64 needs { Gdi } {
+    let buf = Vec.filled<u16>(name.len()+1,0)
+    for i in 0..name.len() { buf[i] = name.byte(i).to_u16() }
+    let family = Ref {}
+    if Gdi.family(buf,0,mut family) != 0 { return 0 }
+    family.value
+}
+
+priv fn font_at(family:u64,size:f32,bold:i32) -> u64 needs { Gdi } {
+    let handle = Ref {}
+    if Gdi.font(family,size,bold,2,mut handle) != 0 { return 0 }
+    handle.value
+}
+
+priv fn open_canvas(mut c:Canvas,hwnd:u64,w:i32,h:i32,s:f64) -> bool needs { Ui, Gdi } {
+    if w <= 0 || h <= 0 || w > 4096 || h > 4096 || s <= 0.0 { return false }
+    let front = Ui.dc(hwnd)
+    if front == 0 { return false }
+    defer { let _ = Ui.release_dc(hwnd,front) }
+    c.width = w
+    c.height = h
+    c.dc = Ui.memory(front)
+    if c.dc == 0 { return false }
+    let out = Ref {}
+    c.dib = Ui.buffer(front,Bitmap { w, h:-h },0,mut out,0,0)
+    if c.dib == 0 || out.value == 0 { return false }
+    c.pixels = out.value
+    c.old = Ui.select_obj(c.dc,c.dib)
+    if c.old == 0 || Gdi.open(c.dc,mut out) != 0 { return false }
+    c.g = out.value
+    if Gdi.smooth(c.g,4) != 0 || Gdi.hint(c.g,4) != 0 || Gdi.scale(c.g,s.to_f32(),s.to_f32(),0) != 0 { return false }
+    if Gdi.brush(0xffffffff,mut out) != 0 { return false }
+    c.brush = out.value
+    if Gdi.pen(0xffffffff,1.0,2,mut out) != 0 { return false }
+    c.pen = out.value
+    let _ = Gdi.caps(c.pen,2,2,2)
+    if Gdi.path(0,mut out) != 0 { return false }
+    c.path = out.value
+    if Gdi.format(0x1000,0,mut out) != 0 { return false }
+    c.format = out.value
+    let _ = Gdi.valign(c.format,1)
+    let normal = face("Segoe UI")
+    if normal == 0 { return false }
+    defer { let _ = Gdi.drop_family(normal) }
+    let strong = face("Segoe UI Semibold")
+    if strong == 0 { return false }
+    defer { let _ = Gdi.drop_family(strong) }
+    c.small = font_at(normal,12.0,0)
+    c.tag = font_at(strong,12.0,0)
+    c.regular = font_at(normal,14.0,0)
+    c.button = font_at(strong,14.0,0)
+    c.title = font_at(strong,21.0,0)
+    c.reading = font_at(strong,32.0,0)
+    c.value = font_at(strong,17.0,0)
+    if c.title != 0 { cache_background(mut c) }
+    c.small != 0 && c.tag != 0 && c.regular != 0 && c.button != 0 && c.title != 0 && c.reading != 0 && c.value != 0
+}
+
+// Keep the static dark gradient and both soft glows at native DPI. Rebuild
+// the single cache on resize. Allocation failure falls back to direct drawing.
+priv fn cache_background(mut c:Canvas) needs { Ui,Gdi } {
+    c.backdrop = Ui.memory(c.dc)
+    if c.backdrop == 0 { return }
+    let pixels = Ref {}
+    c.back_image = Ui.buffer(c.dc,Bitmap { w:c.width,h:-c.height },0,mut pixels,0,0)
+    if c.back_image == 0 { return }
+    c.back_old = Ui.select_obj(c.backdrop,c.back_image)
+    if c.back_old == 0 { return }
+    background(c)
+    if Gdi.flush(c.g,1) != 0 || Ui.blit(c.backdrop,0,0,c.width,c.height,c.dc,0,0,0xCC0020) == 0 {
+        let _ = Ui.select_obj(c.backdrop,c.back_old)
+        c.back_old = 0
+    }
+}
+
+priv fn present(c:Canvas,hwnd:u64) -> bool needs { Ui, Gdi } {
+    let dest = Ui.dc(hwnd)
+    if dest == 0 { return false }
+    defer { let _ = Ui.release_dc(hwnd,dest) }
+    Gdi.flush(c.g,1) == 0 && Ui.blit(dest,0,0,c.width,c.height,c.dc,0,0,0xCC0020) != 0
+}
+
+priv fn ink(c:Canvas,argb:u32) -> u64 needs { Gdi } {
+    let _ = Gdi.tint(c.brush,argb)
+    c.brush
+}
+
+priv fn nib(c:Canvas,argb:u32,width:f64) -> u64 needs { Gdi } {
+    let _ = Gdi.color(c.pen,argb)
+    let _ = Gdi.width(c.pen,width.to_f32())
+    c.pen
+}
+
+priv fn point(x:f64,y:f64) -> Pt { Pt { x:x.to_f32(),y:y.to_f32() } }
+
+priv fn line(c:Canvas,x:f64,y:f64,b:f64,d:f64,color:u32,width:f64) needs { Gdi } {
+    let _ = Gdi.line(c.g,nib(c,color,width),x.to_f32(),y.to_f32(),b.to_f32(),d.to_f32())
+}
+
+priv fn curve(c:Canvas,a:Pt,b:Pt,d:Pt,e:Pt,color:u32,width:f64) needs { Gdi } {
+    let _ = Gdi.curve(c.g,nib(c,color,width),a.x,a.y,b.x,b.y,d.x,d.y,e.x,e.y)
+}
+
+priv fn arc(c:Canvas,x:f64,y:f64,r:f64,start:f64,sweep:f64,color:u32,width:f64) needs { Gdi } {
+    let _ = Gdi.arc(c.g,nib(c,color,width),(x-r).to_f32(),(y-r).to_f32(),(r*2.0).to_f32(),(r*2.0).to_f32(),start.to_f32(),sweep.to_f32())
+}
+
+priv fn disc(c:Canvas,x:f64,y:f64,r:f64,color:u32) needs { Gdi } {
+    let _ = Gdi.circle(c.g,ink(c,color),(x-r).to_f32(),(y-r).to_f32(),(r*2.0).to_f32(),(r*2.0).to_f32())
+}
+
+priv fn stop_path(c:Canvas,color:u32,stroke:u32,width:f64) needs { Gdi } {
+    let _ = Gdi.finish(c.path)
+    if color != 0 { let _ = Gdi.fill(c.g,ink(c,color),c.path) }
+    if stroke != 0 { let _ = Gdi.stroke(c.g,nib(c,stroke,width),c.path) }
+}
+
+priv fn rounded(c:Canvas,x:f64,y:f64,w:f64,h:f64,r:f64) needs { Gdi } {
+    let a = x.to_f32()
+    let b = y.to_f32()
+    let sz = (r*2.0).to_f32()
+    let right = (x+w).to_f32()-sz
+    let bottom = (y+h).to_f32()-sz
+    let _ = Gdi.reset(c.path)
+    let _ = Gdi.bend(c.path,a,b,sz,sz,180.0,90.0)
+    let _ = Gdi.bend(c.path,right,b,sz,sz,270.0,90.0)
+    let _ = Gdi.bend(c.path,right,bottom,sz,sz,0.0,90.0)
+    let _ = Gdi.bend(c.path,a,bottom,sz,sz,90.0,90.0)
+}
+
+priv fn tile(c:Canvas,x:f64,y:f64,w:f64,h:f64,r:f64,color:u32,outline:u32) needs { Gdi } {
+    rounded(c,x,y,w,h,r)
+    stop_path(c,color,outline,1.0)
+}
+
+priv fn fade(c:Canvas,a:Pt,b:Pt,top:u32,base:u32) needs { Gdi } {
+    let brush = Ref {}
+    if Gdi.gradient(a,b,top,base,0,mut brush) != 0 { return }
+    let _ = Gdi.fill(c.g,brush.value,c.path)
+    let _ = Gdi.drop_brush(brush.value)
+}
+
+priv fn cubic(c:Canvas,a:Pt,b:Pt,d:Pt,e:Pt) needs { Gdi } {
+    let _ = Gdi.cubic(c.path,a.x,a.y,b.x,b.y,d.x,d.y,e.x,e.y)
+}
+
+// All interface text is local. Tilde represents a degree in the ASCII source.
+priv fn label(c:Canvas,x:f64,y:f64,w:f64,text:str,font:u64,color:u32,align:i32) needs { Gdi } {
+    if text.is_empty() { return }
+    let buf = Vec.filled<u16>(text.len()+1,0)
+    for i in 0..text.len() {
+        let ch = text.byte(i)
+        buf[i] = if ch == 126 { 176 } else { ch.to_u16() }
+    }
+    let bounds = BoxF { x:x.to_f32(),y:(y-23.0).to_f32(),w:w.to_f32(),h:46.0 }
+    let _ = Gdi.align(c.format,align)
+    let _ = Gdi.text(c.g,buf,text.len().to_i32(),font,bounds,c.format,ink(c,color))
+}

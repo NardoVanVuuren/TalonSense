@@ -1,0 +1,201 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+// The layouts below are for the 64-bit Windows SDK.
+@repr(C)
+priv struct ClassInfo {
+    size: u32 = 80
+    style: u32 = 35
+    proc: u64
+    cls_extra: i32 = 0
+    win_extra: i32 = 0
+    instance: u64
+    icon: u64 = 0
+    cursor: u64
+    background: u64 = 0
+    menu: u64 = 0
+    name: u64
+    small: u64 = 0
+}
+@repr(C) @derive(Copy)
+priv struct Message {
+    window: u64 = 0
+    id: u32 = 0
+    pad: u32 = 0
+    wp: u64 = 0
+    lp: u64 = 0
+    time: u32 = 0
+    x: i32 = 0
+    y: i32 = 0
+    extra: u32 = 0
+}
+@repr(C) @derive(Copy)
+priv struct Bounds {
+    x: i32 = 0
+    y: i32 = 0
+    right: i32 = 0
+    bottom: i32 = 0
+}
+
+@repr(C)
+priv struct TrayIcon {
+    size: u32 = 104
+    pad: u32 = 0
+    hwnd: u64
+    id: u32 = 1
+    flags: u32 = 7
+    callback: u32 = 32769
+    padding: u32 = 0
+    icon: u64
+    // NOTIFYICONDATAA V1 has 64 bytes of tooltip storage.
+    a: u64 = 0x6E65536E6F6C6154
+    b: u64 = 0x6573
+    c: u64 = 0
+    d: u64 = 0
+    e: u64 = 0
+    f: u64 = 0
+    g: u64 = 0
+    h: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct Point { x:i32 = 0, y:i32 = 0 }
+
+@repr(C) @derive(Copy)
+priv struct MonitorInfo {
+    size:u32 = 40
+    screen:Bounds = Bounds {}
+    work:Bounds = Bounds {}
+    flags:u32 = 0
+}
+
+priv extern service Ui {
+    fn child(parent:u64,id:i32) -> u64 = "GetDlgItem"
+    fn enable(hwnd:u64,enable:i32) -> i32 = "EnableWindow"
+    fn enabled(hwnd:u64) -> i32 = "IsWindowEnabled"
+    fn focus(hwnd:u64) -> u64 = "SetFocus"
+    fn monitor(xy:u64,which:u32) -> u64 = "MonitorFromPoint"
+    fn screen_for(hwnd:u64,which:u32) -> u64 = "MonitorFromWindow"
+    fn info(monitor:u64,mut bounds:MonitorInfo) -> i32 = "GetMonitorInfoW"
+    fn name(hwnd:u64,@ptr mut buf:[u16],size:i32) -> i32 = "GetWindowTextW"
+    @c_symbol("talon_window")
+    fn proc() -> std.ffi.CFn<fn(u64,u32,u64,u64) -> u64>
+    fn default_proc(hwnd:u64,id:u32,wp:u64,lp:u64) -> u64 = "DefWindowProcA"
+    fn post(hwnd:u64,id:u32,wp:u64,lp:u64) -> i32 = "PostMessageA"
+    fn send(hwnd:u64,id:u32,wp:u64,lp:u64) -> u64 = "SendMessageA"
+    fn module(name:u64) -> u64 = "GetModuleHandleA"
+    fn icon(module:u64,name:u64) -> u64 = "LoadIconA"
+    fn cursor(module:u64,name:u64) -> u64 = "LoadCursorA"
+    fn set_cursor(cursor:u64) -> u64 = "SetCursor"
+    fn register(cls:ClassInfo) -> u16 = "RegisterClassExA"
+    fn create(ex:u32,cls:std.ffi.CStr,title:std.ffi.CStr,style:u32,x:i32,y:i32,w:i32,h:i32,parent:u64,menu:u64,inst:u64,param:u64) -> u64 = "CreateWindowExA"
+    fn show(hwnd:u64,how:i32) -> i32 = "ShowWindow"
+    fn valid(hwnd:u64) -> i32 = "IsWindow"
+    fn destroy(hwnd:u64) -> i32 = "DestroyWindow"
+    fn activate(hwnd:u64) -> i32 = "SetForegroundWindow"
+    fn find(cls:u64,title:std.ffi.CStr) -> u64 = "FindWindowA"
+    fn message(name:std.ffi.CStr) -> u32 = "RegisterWindowMessageA"
+    fn title(hwnd:u64,@ptr title:[u16]) -> i32 = "SetWindowTextW"
+    fn previous(hwnd:u64,after:u64,cls:std.ffi.CStr,title:u64) -> u64 = "FindWindowExA"
+    fn effects(op:u32,n:u32,mut value:Word,flags:u32) -> i32 = "SystemParametersInfoW"
+    fn is_shown(hwnd:u64) -> i32 = "IsWindowVisible"
+    fn load_icon(module:u64,id:u64,kind:u32,w:i32,h:i32,flags:u32) -> u64 = "LoadImageA"
+    fn peek(mut msg:Message,hwnd:u64,low:u32,high:u32,remove:u32) -> i32 = "PeekMessageA"
+    fn dispatch(msg:Message) -> u64 = "DispatchMessageA"
+    fn wait(count:u32,handles:u64,all:i32,ms:u32,mask:u32) -> u32 = "MsgWaitForMultipleObjects"
+    fn work_area(op:u32,n:u32,mut area:Bounds,flags:u32) -> i32 = "SystemParametersInfoA"
+    fn screen(index:i32) -> i32 = "GetSystemMetrics"
+    fn dpi_window(hwnd:u64) -> u32 = "GetDpiForWindow"
+    fn place(hwnd:u64,after:u64,x:i32,y:i32,w:i32,h:i32,flags:u32) -> i32 = "SetWindowPos"
+    fn corner(hwnd:u64,attr:u32,value:Word,size:u32) -> i32 = "DwmSetWindowAttribute"
+    fn tray(op:u32,info:TrayIcon) -> i32 = "Shell_NotifyIconA"
+    fn menu() -> u64 = "CreatePopupMenu"
+    fn item(menu:u64,flags:u32,id:u64,label:std.ffi.CStr) -> i32 = "AppendMenuA"
+    fn popup(menu:u64,flags:u32,x:i32,y:i32,reserved:i32,hwnd:u64,rect:u64) -> i32 = "TrackPopupMenu"
+    fn destroy_menu(menu:u64) -> i32 = "DestroyMenu"
+    fn mouse(mut p:Point) -> i32 = "GetCursorPos"
+    fn client(hwnd:u64,mut p:Point) -> i32 = "ScreenToClient"
+    fn capture(hwnd:u64) -> u64 = "SetCapture"
+    fn uncapture() -> i32 = "ReleaseCapture"
+    fn key(code:i32) -> i16 = "GetKeyState"
+    fn dc(hwnd:u64) -> u64 = "GetDC"
+    fn release_dc(hwnd:u64,dc:u64) -> i32 = "ReleaseDC"
+    fn memory(dc:u64) -> u64 = "CreateCompatibleDC"
+    fn delete_dc(dc:u64) -> i32 = "DeleteDC"
+    fn buffer(dc:u64,info:Bitmap,usage:u32,mut pixels:Ref,mapping:u64,offset:u32) -> u64 = "CreateDIBSection"
+    fn select_obj(dc:u64,obj:u64) -> u64 = "SelectObject"
+    fn discard(obj:u64) -> i32 = "DeleteObject"
+    fn blit(dc:u64,x:i32,y:i32,w:i32,h:i32,src:u64,sx:i32,sy:i32,rop:u32) -> i32 = "BitBlt"
+    fn copy_bytes(@ptr mut dst:[u8],address:u64,bytes:u64) -> u64 = "memmove"
+}
+
+@repr(C) @derive(Copy)
+priv struct Bitmap {
+    size:u32 = 40
+    w:i32
+    h:i32
+    planes:u16 = 1
+    bits:u16 = 32
+    compression:u32 = 0
+    bytes:u32 = 0
+    x:i32 = 0
+    y:i32 = 0
+    colors:u32 = 0
+    important:u32 = 0
+    extra:u32 = 0
+}
+
+// Synchronous messages (including power notifications) cannot be intercepted
+// by PeekMessage alone. Pass only scalars to the regular event loop.
+@c_fn("talon_window")
+pub fn window_proc(hwnd:u64,id:u32,wp:u64,lp:u64) -> u64 {
+    provide { Ui } {
+        // Owner-drawn child buttons expose names, focus and the default
+        // action to Windows. The parent composites their visual appearance.
+        if id == 0x002B && wp >= 4100 && wp <= 4119 { return 1 }
+        if id == 0x0111 && wp >= 4100 && wp < 4119 && lp != 0 {
+            if Ui.child(hwnd,wp.to_i32()) == lp { let _ = Ui.post(hwnd,32776,wp,lp) }
+            return 0
+        }
+        if id == 0x0010 {
+            let _ = Ui.post(hwnd,32770,0,0)
+            return 0
+        }
+        if id == 0x0218 && (wp == 10 || wp == 18 || wp == 7) {
+            let _ = Ui.post(hwnd,32771,0,0)
+            return 1
+        }
+        if id == 0x02E0 || id == 0x007E {
+            let _ = Ui.post(hwnd,32772,0,0)
+            return 0
+        }
+        if id == 0x215 { let _ = Ui.post(hwnd,32774,0,0) }
+        if id == 0x1a { let _ = Ui.post(hwnd,32775,0,0) }
+        if id == 0x14 { return 1 }
+        if id == 0x0F { let _ = Ui.post(hwnd,32773,0,0) }
+        Ui.default_proc(hwnd,id,wp,lp)
+    }
+}
+
+priv fn new_window(w:i32,h:i32,x:i32,y:i32,icon:u64,hidden:bool) -> u64 needs { Ui } {
+    let module = Ui.module(0)
+    let name = c"TalonSense.Blood.PHN16S71"
+    let cls = ClassInfo {
+        style:3,proc:Ui.proc().raw(), instance:module, name:name.as_ptr(),
+        icon,small:icon,cursor:Ui.cursor(0,32512),
+    }
+    if Ui.register(cls) == 0 { return 0 }
+    let ex:u32 = if hidden { 0x08000080 } else { 0x00000080 }
+    let hwnd = Ui.create(ex,name,c"TalonSense",0x80000000,x,y,w,h,0,0,module,0)
+    if hwnd != 0 { let _ = Ui.corner(hwnd,33,Word { value:2 },4) }
+    hwnd
+}
+
+test "Win64 window, message, bitmap and notification structures" {
+    assert std.mem.size_of<ClassInfo>() == 80
+    assert std.mem.size_of<Message>() == 48
+    assert std.mem.size_of<Bounds>() == 16
+    assert std.mem.size_of<MonitorInfo>() == 40
+    assert std.mem.size_of<Bitmap>() == 44
+    assert std.mem.size_of<TrayIcon>() == 104
+}

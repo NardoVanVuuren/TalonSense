@@ -1,0 +1,97 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+// Standard Win32 children expose the owner-drawn panel without a second path
+// to the controller. Names and placement come from the same state as painting.
+priv struct NativeControls {
+    names:Vec<str>
+    placed:bool = false
+    scale:f64 = 0.0
+    editor:bool = false
+    battery_row:bool = false
+    keyboard:Key = .None
+}
+
+priv fn control_order() -> [Key;19] {
+    [.Quiet,.Balanced,.Performance,.Turbo,.Eco,.Auto,.Boost,.Max,
+        .CpuMinus,.CpuTrack,.CpuPlus,.GpuMinus,.GpuTrack,.GpuPlus,.Cancel,.Apply,.Menu,.Hide,.Exit]
+}
+
+priv fn control_name(p:Panel,k:Key) -> str {
+    let a = p.cpu
+    let b = p.gpu
+    let name = match k {
+        .Hide => "Hide to tray",
+        .Menu => "TalonSense menu",
+        .CpuMinus => "Decrease CPU boost, $a percent",
+        .CpuPlus => "Increase CPU boost, $a percent",
+        .GpuMinus => "Decrease GPU boost, $b percent",
+        .GpuPlus => "Increase GPU boost, $b percent",
+        .CpuTrack => "CPU boost $a percent. Use the arrow keys.",
+        .GpuTrack => "GPU boost $b percent. Use the arrow keys.",
+        .Auto => "Automatic cooling",
+        .Boost => "Edit fan boost",
+        .Max => "Maximum cooling",
+        _ => caption(k),
+    }
+    if marked(p,k) { "$name selected" } else { name }
+}
+
+priv fn native_text(hwnd:u64,text:str) needs { Ui } {
+    let buf = Vec.filled<u16>(text.len()+1,0)
+    for i in 0..text.len() { buf[i] = text.byte(i).to_u16() }
+    let _ = Ui.title(hwnd,buf)
+}
+
+priv fn add_controls(hwnd:u64) -> bool needs { Ui } {
+    let keys = control_order()
+    for i in 0..20 {
+        let label = i == 19 || keys[i] == .CpuTrack || keys[i] == .GpuTrack
+        let kind = if label { c"STATIC" } else { c"BUTTON" }
+        // WS_CHILD, owner-drawn controls. Enable tab stops on the buttons.
+        let style:u32 = if label { 0x4000000D } else { 0x4001000B }
+        let h = Ui.create(0x20,kind,c"",style,0,0,1,1,hwnd,4100+i,Ui.module(0),0)
+        if h == 0 { return false }
+    }
+    true
+}
+
+priv fn sync_controls(mut a:NativeControls,hwnd:u64,p:Panel,scale:f64) needs { Ui } {
+    let update = !a.placed || a.editor != p.editor || a.battery_row != battery(p) || a.scale != scale
+    let keys = control_order()
+    for i in 0..20 {
+        let child = Ui.child(hwnd,(4100+i).to_i32())
+        let info = i == 19
+        let k:Key = if info { .None } else { keys[i] }
+        let visible = info || shown(p,k)
+        if update && !visible { let _ = Ui.show(child,0) }
+        if !visible { continue }
+        let text = if info { state_text(p) } else { control_name(p,k) }
+        if a.names[i] != text {
+            native_text(child,text)
+            a.names[i] = text
+        }
+        let allowed = info || enabled(p,k)
+        if (Ui.enabled(child) != 0) != allowed {
+            let _ = Ui.enable(child,if allowed { 1 } else { 0 })
+        }
+        if update {
+            let z = if info { Zone { x:20.0,y:490.0,w:397.0,h:37.0 } } else { zone(k,battery(p)) }
+            let _ = Ui.place(child,0,(z.x*scale).to_i32(),(z.y*scale).to_i32(),(z.w*scale).to_i32(),(z.h*scale).to_i32(),0x54)
+        }
+        if k != .None && p.focus == k && allowed && p.focus != a.keyboard { let _ = Ui.focus(child) }
+    }
+    a.placed = true
+    a.editor = p.editor
+    a.battery_row = battery(p)
+    a.scale = scale
+    a.keyboard = p.focus
+}
+
+priv fn native_action(mut p:Panel,hwnd:u64,id:u64,child:u64) needs { Ui } {
+    if !p.visible || id < 4100 || id >= 4119 || child == 0 { return }
+    if Ui.child(hwnd,id.to_i32()) != child || Ui.enabled(child) == 0 || Ui.is_shown(child) == 0 { return }
+    let keys = control_order()
+    let k = keys[id-4100]
+    if shown(p,k) && enabled(p,k) { activate(mut p,k) }
+}

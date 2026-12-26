@@ -1,0 +1,237 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+priv const PANEL_W:f64 = 512.0
+priv const PANEL_H:f64 = 536.0
+priv const REFRESH_MS:u64 = 2500
+
+@derive(Copy, Eq)
+priv enum Key {
+    None, Hide, Menu, Quiet, Balanced, Performance, Turbo, Eco, Auto, Boost, Max,
+    Cancel, CpuMinus, CpuPlus, GpuMinus, GpuPlus, CpuTrack, GpuTrack, Apply, Exit, Drag,
+}
+
+@derive(Copy)
+priv struct Zone { x:f64, y:f64, w:f64, h:f64 }
+
+priv struct Panel {
+    now:u64 = 0
+    report:Reply = Reply {}
+    known:u64 = 0
+    latest:Notice = .NotReady
+    message_until:u64 = 0
+    busy:bool = false
+    sent:Intent = .Refresh
+    pending:bool = false
+    next:Command = Command {}
+    refresh_at:u64 = 0
+    visible:bool = false
+    closed:bool = false
+    show:bool = false
+    menu:bool = false
+    changed:bool = true
+    wants_quit:bool = false
+    editor:bool = false
+    cpu:u64 = 55
+    gpu:u64 = 65
+    hot:Key = .None
+    down:Key = .None
+    focus:Key = .None
+    cpu_phase:f64 = 0.0
+    gpu_phase:f64 = 0.0
+    cpu_arc:f64 = 0.0
+    gpu_arc:f64 = 0.0
+    pulse:f64 = 0.0
+    reveal:f64 = 0.0
+    motion:bool = true
+}
+
+// Hit testing and drawing share the same geometry, including the battery row.
+priv fn zone(key:Key,battery:bool) -> Zone {
+    match key {
+        .Hide => Zone { x:461.0,y:13.0,w:38.0,h:38.0 },
+        .Menu => Zone { x:419.0,y:13.0,w:38.0,h:38.0 },
+        .Quiet => Zone { x:20.0,y:337.0,w:104.0,h:44.0 },
+        .Balanced => if battery { Zone { x:260.0,y:337.0,w:232.0,h:44.0 } } else { Zone { x:131.0,y:337.0,w:114.0,h:44.0 } },
+        .Performance => Zone { x:252.0,y:337.0,w:132.0,h:44.0 },
+        .Turbo => Zone { x:391.0,y:337.0,w:101.0,h:44.0 },
+        .Eco => Zone { x:20.0,y:337.0,w:232.0,h:44.0 },
+        .Auto => Zone { x:20.0,y:427.0,w:152.0,h:44.0 },
+        .Boost => Zone { x:180.0,y:427.0,w:152.0,h:44.0 },
+        .Max => Zone { x:340.0,y:427.0,w:152.0,h:44.0 },
+        .CpuMinus => Zone { x:78.0,y:335.0,w:34.0,h:34.0 },
+        .CpuPlus => Zone { x:389.0,y:335.0,w:34.0,h:34.0 },
+        .GpuMinus => Zone { x:78.0,y:375.0,w:34.0,h:34.0 },
+        .GpuPlus => Zone { x:389.0,y:375.0,w:34.0,h:34.0 },
+        .CpuTrack => Zone { x:121.0,y:335.0,w:259.0,h:34.0 },
+        .GpuTrack => Zone { x:121.0,y:375.0,w:259.0,h:34.0 },
+        .Cancel => Zone { x:180.0,y:427.0,w:152.0,h:44.0 },
+        .Apply => Zone { x:340.0,y:427.0,w:152.0,h:44.0 },
+        .Exit => Zone { x:424.0,y:491.0,w:74.0,h:36.0 },
+        .Drag => Zone { x:0.0,y:0.0,w:414.0,h:60.0 },
+        .None => Zone { x:0.0,y:0.0,w:0.0,h:0.0 },
+    }
+}
+
+priv fn battery(p:Panel) -> bool { p.report.supply.known && !p.report.supply.ac }
+
+priv fn shown(p:Panel,k:Key) -> bool {
+    match k {
+        .None => false,
+        .Menu => true,
+        .Hide => true,
+        .Drag => true,
+        .Exit => true,
+        .Quiet => !p.editor && !battery(p),
+        .Performance => !p.editor && !battery(p),
+        .Turbo => !p.editor && !battery(p),
+        .Eco => !p.editor && battery(p),
+        .Balanced => !p.editor,
+        .Auto => true,
+        .Boost => !p.editor,
+        .Max => !p.editor,
+        _ => p.editor,
+    }
+}
+
+priv fn hit(p:Panel,x:f64,y:f64) -> Key {
+    let keys:[Key;20] = [.Hide,.Menu,.Quiet,.Balanced,.Performance,.Turbo,.Eco,.Auto,.Boost,.Max,
+        .Cancel,.CpuMinus,.CpuPlus,.GpuMinus,.GpuPlus,.CpuTrack,.GpuTrack,.Apply,.Exit,.Drag]
+    for key in keys {
+        if shown(p,key) {
+            let z = zone(key,battery(p))
+            if x >= z.x && x < z.x+z.w && y >= z.y && y < z.y+z.h { return key }
+        }
+    }
+    .None
+}
+
+priv fn target(key:Key) -> u64 {
+    match key {
+        .Quiet => QUIET,
+        .Balanced => BALANCED,
+        .Performance => PERFORMANCE,
+        .Turbo => TURBO,
+        .Eco => ECO,
+        _ => INVALID,
+    }
+}
+
+priv fn fresh(p:Panel) -> bool {
+    !p.report.ended && p.report.data.valid && p.now >= p.known && p.now-p.known < 8000
+}
+
+priv fn writing(p:Panel) -> bool {
+    p.pending || (p.busy && p.sent != .Refresh && p.sent != .SupplyChange)
+}
+
+priv fn eligible_command(cmd:Command,s:Supply,d:Readings) -> bool {
+    let cold = cool(d.cpu_temp.to_u64(),d.gpu_temp.to_u64())
+    if cmd.intent == .Power { return selectable(cmd.mode,s) && (!advanced(cmd.mode) || cold) }
+    if cmd.intent == .Max { return ready(s) }
+    cmd.intent == .Boost && ready(s) && cold && speed_ok(cmd.cpu) && speed_ok(cmd.gpu)
+}
+
+priv fn enabled(p:Panel,key:Key) -> bool {
+    if key == .None { return false }
+    if key == .Menu || key == .Exit || key == .Cancel || key == .Hide || key == .Drag { return true }
+    if p.report.ended || writing(p) || p.wants_quit { return false }
+    if key == .Auto { return p.latest != .NotReady || p.report.owns }
+    if !fresh(p) || p.latest == .AutoFailed { return false }
+    if key == .CpuMinus && p.cpu == 25 { return false }
+    if key == .CpuPlus && p.cpu == 95 { return false }
+    if key == .GpuMinus && p.gpu == 25 { return false }
+    if key == .GpuPlus && p.gpu == 95 { return false }
+    let mode = target(key)
+    let cmd = if mode != INVALID { Command { intent:.Power,mode } }
+        else if key == .Max { Command { intent:.Max } }
+        else { Command { intent:.Boost,cpu:p.cpu,gpu:p.gpu } }
+    eligible_command(cmd,p.report.supply,p.report.data)
+}
+
+priv fn marked(p:Panel,k:Key) -> bool {
+    if !fresh(p) { return false }
+    let profile = p.report.data.profile.to_u64()
+    let fans = p.report.data.fans.to_u64()
+    if target(k) != INVALID { return target(k) == profile }
+    (k == .Auto && fans == AUTO) || (k == .Boost && fans == BOOST) || (k == .Max && fans == MAX_FANS)
+}
+
+priv fn draft(n:u64) -> u64 {
+    if n < 25 { return 25 }
+    if n > 95 { return 95 }
+    ((n+2)/5)*5
+}
+
+priv fn slide(mut p:Panel,k:Key,x:f64) {
+    if !p.editor || !enabled(p,k) { return }
+    let value:u64 = if x <= 128.0 { 25 } else if x >= 373.0 { 95 }
+        else { 25+5*((x-128.0)/17.5+0.5).to_u64() }
+    if k == .CpuTrack { p.cpu = draft(value) }
+    if k == .GpuTrack { p.gpu = draft(value) }
+    p.changed = true
+}
+
+priv fn enqueue(mut p:Panel,cmd:Command) {
+    if p.report.ended || p.wants_quit { return }
+    if cmd.intent == .Quit {
+        p.wants_quit = true
+        // Keep an explicit Auto even if this instance did not set the fans.
+        if (p.pending && p.next.intent == .Automatic) || (p.busy && p.sent == .Automatic) {
+            p.changed = true
+            return
+        }
+    }
+    if p.pending && cmd.intent != .Quit && cmd.intent != .Automatic { return }
+    p.next = cmd
+    p.pending = true
+    p.changed = true
+}
+
+priv fn activate(mut p:Panel,key:Key) {
+    if !shown(p,key) || !enabled(p,key) { return }
+    let m = target(key)
+    if m != INVALID {
+        if !marked(p,key) { enqueue(mut p,Command { intent:.Power,mode:m }) }
+        return
+    }
+    p.changed = true
+    match key {
+        .Exit => if p.report.ended { p.closed = true } else { enqueue(mut p,Command { intent:.Quit }) },
+        .Hide => {
+            p.visible = false
+            p.report.data.valid = false
+            p.editor = false
+            p.focus = .None
+        },
+        .Menu => { p.menu = true },
+        .Auto => {
+            p.editor = false
+            enqueue(mut p,Command { intent:.Automatic })
+        },
+        .Max => if !marked(p,key) { enqueue(mut p,Command { intent:.Max }) },
+        .Boost => {
+            if marked(p,.Boost) {
+                p.cpu = draft(p.report.data.cpu_boost.to_u64())
+                p.gpu = draft(p.report.data.gpu_boost.to_u64())
+            }
+            p.editor = true
+            p.focus = .None
+            p.reveal = 0.0
+        },
+        .CpuMinus => { p.cpu = draft(p.cpu-5) },
+        .CpuPlus => { p.cpu = draft(p.cpu+5) },
+        .GpuMinus => { p.gpu = draft(p.gpu-5) },
+        .GpuPlus => { p.gpu = draft(p.gpu+5) },
+        .Apply => {
+            enqueue(mut p,Command { intent:.Boost,cpu:p.cpu,gpu:p.gpu })
+            p.editor = false
+            p.focus = .None
+        },
+        .Cancel => {
+            p.editor = false
+            p.focus = .None
+        },
+        _ => {},
+    }
+}

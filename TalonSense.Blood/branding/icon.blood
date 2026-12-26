@@ -1,0 +1,54 @@
+namespace branding
+
+// SPDX-License-Identifier: GPL-3.0-only
+// Build-time tool only. Embed the original multi-resolution Windows icon
+// without a dependency on a managed runtime or an adjacent file at launch.
+priv extern service Resource {
+    fn begin(name:std.ffi.CStr,remove:i32) -> u64 = "BeginUpdateResourceA"
+    fn add(handle:u64,kind:u64,id:u64,lang:u16,@ptr data:[u8],size:u32) -> i32 = "UpdateResourceA"
+    fn finish(handle:u64,discard:i32) -> i32 = "EndUpdateResourceA"
+}
+
+priv fn word(raw:[u8],i:u64) -> u64 {
+    raw[i].to_u64() + raw[i+1].to_u64()*256
+}
+
+priv fn dword(raw:[u8],i:u64) -> u64 {
+    word(raw,i) + word(raw,i+2)*65536
+}
+
+priv fn embed(handle:u64,raw:Vec<u8>) -> bool needs { Resource } {
+    if raw.len() < 6 || word(raw,0) != 0 || word(raw,2) != 1 { return false }
+    let count = word(raw,4)
+    if count == 0 || count > 64 || raw.len() < 6+count*16 { return false }
+    let group = Vec.filled<u8>(6+count*14,0)
+    for i in 0..6 { group[i] = raw[i] }
+    for i in 0..count {
+        let pos = 6+i*16
+        let size = dword(raw,pos+8)
+        let offset = dword(raw,pos+12)
+        if size == 0 || offset < 6+count*16 || offset+size > raw.len() { return false }
+        let image = raw.slice(offset,offset+size)
+        if Resource.add(handle,3,1+i,1033,image,size.to_u32()) == 0 { return false }
+        for j in 0..12 { group[6+i*14+j] = raw[pos+j] }
+        group[6+i*14+12] = (i+1).to_u8()
+    }
+    Resource.add(handle,14,101,1033,group,group.len().to_u32()) != 0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs } {
+    let icon = try std.sys.Fs.read("TalonSense.ico")
+    if icon is .Ok(raw) {
+        provide { Resource } {
+            let file = Resource.begin(c"TalonSense.exe",0)
+            if file == 0 { return 2 }
+            if !embed(file,raw) || !version(file) {
+                let _ = Resource.finish(file,1)
+                return 3
+            }
+            if Resource.finish(file,0) == 0 { return 4 }
+            return 0
+        }
+    }
+    1
+}

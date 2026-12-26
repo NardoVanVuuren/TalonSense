@@ -1,0 +1,152 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+// Win64 COM ABI. Slots are from WbemCli.h. The worker owns every interface
+// and releases it in the same apartment. No shell, scripts or external host.
+@repr(C) @derive(Copy)
+priv struct Guid { a:u32, b:u16, c:u16, tail:u64 }
+
+@repr(C) @derive(Copy)
+priv struct Ref { value:u64 = 0 }
+
+@repr(C) @derive(Copy)
+priv struct Word { value:u32 = 0 }
+
+// VARIANT is 24 bytes on Windows x64. Link the automation allocator so WMI
+// gets real BSTRs with length prefixes, including for the uint64 decimal form.
+@repr(C) @derive(Copy)
+priv struct Variant {
+    vt:u16 = 0
+    r1:u16 = 0
+    r2:u32 = 0
+    data:u64 = 0
+    extra:u64 = 0
+}
+
+priv shareable extern service Com {
+    fn init(reserved:u64, flags:u32) -> i32 = "CoInitializeEx"
+    fn finish() = "CoUninitialize"
+    fn secure(sd:u64, count:i32, services:u64, reserved:u64, auth:u32, imp:u32, info:u64, caps:u32, nullarg:u64) -> i32 = "CoInitializeSecurity"
+    fn create(cls:Guid, outer:u64, where:u32, id:Guid, mut obj:Ref) -> i32 = "CoCreateInstance"
+    fn blanket(obj:u64, svc:u32, authz:u32, principal:u64, level:u32, imp:u32, auth:u64, caps:u32) -> i32 = "CoSetProxyBlanket"
+    fn string(@ptr chars:[u16], count:u32) -> u64 = "SysAllocStringLen"
+    fn free(b:u64) = "SysFreeString"
+    fn len(b:u64) -> u32 = "SysStringLen"
+    fn clear(mut v:Variant) -> i32 = "VariantClear"
+    @indirect priv fn release(fp:u64, obj:u64) -> u32
+    @indirect priv fn connect(fp:u64, obj:u64, ns:u64, user:u64, password:u64, locale:u64, flags:i32, authority:u64, ctx:u64, mut svc:Ref) -> i32
+    @indirect priv fn query(fp:u64, obj:u64, lang:u64, wql:u64, flags:i32, ctx:u64, mut cursor:Ref) -> i32
+    @indirect priv fn next(fp:u64, obj:u64, ms:i32, count:u32, mut row:Ref, mut n:Word) -> i32
+    @indirect priv fn get(fp:u64, obj:u64, name:u64, flags:i32, mut value:Variant, mut cim:Word, flavor:u64) -> i32
+    @indirect priv fn put(fp:u64, obj:u64, name:u64, flags:i32, value:Variant, cim:i32) -> i32
+    @indirect priv fn object(fp:u64, obj:u64, path:u64, flags:i32, ctx:u64, mut result:Ref, call:u64) -> i32
+    @indirect priv fn signature(fp:u64, obj:u64, name:u64, flags:i32, mut inputs:Ref, mut outputs:Ref) -> i32
+    @indirect priv fn spawn_instance(fp:u64, obj:u64, flags:i32, mut result:Ref) -> i32
+    @indirect priv fn invoke(fp:u64, obj:u64, path:u64, name:u64, flags:i32, ctx:u64, inputs:u64, outputs:u64, mut pending:Ref) -> i32
+    @indirect priv fn result(fp:u64, obj:u64, ms:i32, mut result:Ref) -> i32
+}
+
+priv fn bstr(s:str) -> u64 needs { Com } {
+    if s.len() > 2048 { return 0 }
+    let buf = Vec.filled<u16>(s.len()+1,0)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 0 || c > 127 { return 0 }
+        buf[i] = c.to_u16()
+    }
+    Com.string(buf,s.len().to_u32())
+}
+
+priv fn eq_bstr(b:u64,s:str) -> bool needs { Com, std.Unsafe } {
+    if b == 0 || Com.len(b).to_u64() != s.len() { return false }
+    let chars = std.ffi.Ptr.from_raw<u16>(b)
+    for i in 0..s.len() {
+        if chars.read_at(i) != s.byte(i).to_u16() { return false }
+    }
+    true
+}
+
+// Only called with a typed, successfully created COM interface.
+priv fn slot(obj:u64,index:u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(obj).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(index)
+}
+
+priv fn release(obj:u64) needs { Com, std.Unsafe } {
+    if obj != 0 { let _ = Com.release(slot(obj,2),obj) }
+}
+
+priv fn locator() -> u64 needs { Com } {
+    // CLSID_WbemLocator and IID_IWbemLocator.
+    let cls = Guid { a:0x4590F811, b:0x1D3A, c:0x11D0, tail:0x242E4B00AA001F89 }
+    let iid = Guid { a:0xDC12A687, b:0x737F, c:0x11CF, tail:0x242E4B00AA004D88 }
+    let obj = Ref {}
+    if Com.create(cls,0,1,iid,mut obj) != 0 { return 0 }
+    obj.value
+}
+
+priv fn services(loc:u64,ns:str) -> u64 needs { Com, std.Unsafe } {
+    if loc == 0 { return 0 }
+    let b = bstr(ns)
+    if b == 0 { return 0 }
+    defer Com.free(b)
+    let svc = Ref {}
+    if Com.connect(slot(loc,3),loc,b,0,0,0,128,0,0,mut svc) != 0 || svc.value == 0 { return 0 }
+    if Com.blanket(svc.value,10,0,0,3,3,0,0) != 0 {
+        release(svc.value)
+        return 0
+    }
+    svc.value
+}
+
+// S_FALSE and zero rows on the second call is the only successful end.
+// An error, a timeout or an ambiguous identity always fails closed.
+priv fn single(svc:u64,wql:str) -> u64 needs { Com, std.Unsafe } {
+    if svc == 0 { return 0 }
+    let lang = bstr("WQL")
+    let query = bstr(wql)
+    defer Com.free(lang)
+    defer Com.free(query)
+    if lang == 0 || query == 0 { return 0 }
+    let cur = Ref {}
+    if Com.query(slot(svc,20),svc,lang,query,304,0,mut cur) != 0 || cur.value == 0 { return 0 }
+    defer release(cur.value)
+    let row = Ref {}
+    let n = Word {}
+    let next = slot(cur.value,4)
+    if Com.next(next,cur.value,4000,1,mut row,mut n) != 0 || n.value != 1 || row.value == 0 {
+        release(row.value)
+        return 0
+    }
+    let more = Ref {}
+    n.value = 0
+    let end = Com.next(next,cur.value,4000,1,mut more,mut n)
+    if end != 1 || n.value != 0 || more.value != 0 {
+        release(row.value)
+        release(more.value)
+        return 0
+    }
+    row.value
+}
+
+priv fn property(obj:u64,key:str,mut v:Variant,mut kind:Word) -> i32 needs { Com, std.Unsafe } {
+    if obj == 0 { return -1 }
+    let name = bstr(key)
+    if name == 0 { return -1 }
+    defer Com.free(name)
+    Com.get(slot(obj,4),obj,name,0,mut v,mut kind,0)
+}
+
+priv fn equals_text(obj:u64,key:str,expected:str) -> bool needs { Com, std.Unsafe } {
+    let v = Variant {}
+    let kind = Word {}
+    defer { let _ = Com.clear(mut v) }
+    property(obj,key,mut v,mut kind) == 0 && v.vt == 8 && kind.value == 8 && eq_bstr(v.data,expected)
+}
+
+test "Windows x64 COM layouts" {
+    assert std.mem.size_of<Guid>() == 16
+    assert std.mem.size_of<Variant>() == 24
+    assert std.mem.size_of<Ref>() == 8
+    assert std.mem.size_of<Word>() == 4
+}

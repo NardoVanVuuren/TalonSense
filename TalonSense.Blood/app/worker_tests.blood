@@ -1,0 +1,108 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+// Exercise the real command queues without an Acer object, elevation or a GUI.
+test "hidden startup stays idle, visible startup requests one read and hiding stops polls" {
+    let incoming = std.sync.Channel.new<Command>(1)
+    let outgoing = std.sync.Channel.new<Reply>(2)
+    let p = Panel { now:5000 }
+    dispatch_work(mut p,incoming,outgoing)
+    assert !p.busy && incoming.try_recv() is .Err(_)
+    p.visible = true
+    dispatch_work(mut p,incoming,outgoing)
+    assert p.busy && p.sent == .Refresh
+    let first = incoming.try_recv()
+    if first is .Ok(cmd) { assert cmd.intent == .Refresh }
+    else { assert false }
+    dispatch_work(mut p,incoming,outgoing)
+    assert incoming.try_recv() is .Err(_)
+    let loaded = ready_panel()
+    assert outgoing.try_send(loaded.report) is .Ok(_)
+    dispatch_work(mut p,incoming,outgoing)
+    assert !p.busy && fresh(p)
+    assert p.refresh_at == 7500
+    activate(mut p,.Hide)
+    p.now = 18000
+    dispatch_work(mut p,incoming,outgoing)
+    assert !p.busy && !p.pending && incoming.try_recv() is .Err(_)
+    std.sync.Channel.release(move incoming)
+    std.sync.Channel.release(move outgoing)
+}
+
+test "one click behind a read, no changes queued behind a write" {
+    let incoming = std.sync.Channel.new<Command>(1)
+    let outgoing = std.sync.Channel.new<Reply>(2)
+    let p = ready_panel()
+    dispatch_work(mut p,incoming,outgoing)
+    assert p.busy && p.sent == .Refresh && incoming.try_recv() is .Ok(_)
+    activate(mut p,.Quiet)
+    activate(mut p,.Turbo)
+    assert p.pending && p.next.mode == QUIET
+    assert outgoing.try_send(p.report) is .Ok(_)
+    dispatch_work(mut p,incoming,outgoing)
+    let after = incoming.try_recv()
+    if after is .Ok(cmd) { assert cmd.intent == .Power && cmd.mode == QUIET }
+    else { assert false }
+    assert writing(p)
+    activate(mut p,.Max)
+    assert !p.pending
+    enqueue(mut p,Command { intent:.Automatic })
+    assert p.pending
+    activate(mut p,.Exit)
+    assert p.wants_quit && p.next.intent == .Automatic
+    std.sync.Channel.release(move incoming)
+    std.sync.Channel.release(move outgoing)
+}
+
+test "the worker returns to Auto when its input ends after a manual request" {
+    let incoming = std.sync.Channel.new<Command>(2)
+    let outgoing = std.sync.Channel.new<Reply>(2)
+    let store = std.sync.Mutex.new(Vector {})
+    assert incoming.try_send(Command { intent:.Max }) is .Ok(_)
+    std.sync.Channel.close(incoming)
+    assert serve_vectors(store,incoming,outgoing) == .Ok
+    let response = outgoing.try_recv()
+    if response is .Ok(r) { assert r.owns && r.data.fans.to_u64() == MAX_FANS }
+    else { assert false }
+    let checked = std.sync.Mutex.into_inner(move store)
+    assert checked.writes == 2 && checked.auto_attempts == 1 && checked.fan == AUTO
+    std.sync.Channel.release(move incoming)
+    std.sync.Channel.release(move outgoing)
+}
+
+test "the worker does not restore an inherited manual configuration on exit" {
+    let incoming = std.sync.Channel.new<Command>(2)
+    let outgoing = std.sync.Channel.new<Reply>(2)
+    let store = std.sync.Mutex.new(Vector { fan:BOOST,cpu:55,gpu:65 })
+    assert incoming.try_send(Command {}) is .Ok(_)
+    assert incoming.try_send(Command { intent:.Quit }) is .Ok(_)
+    assert serve_vectors(store,incoming,outgoing) == .Ok
+    let first = outgoing.try_recv()
+    if first is .Ok(r) { assert r.data.valid && !r.owns && !r.ended }
+    else { assert false }
+    let last = outgoing.try_recv()
+    if last is .Ok(r) { assert r.ended && !r.owns && r.notice == .Ok }
+    else { assert false }
+    let checked = std.sync.Mutex.into_inner(move store)
+    assert checked.reads == 8 && checked.writes == 0 && !checked.illegal
+    std.sync.Channel.release(move incoming)
+    std.sync.Channel.release(move outgoing)
+}
+
+test "an unavailable worker leaves controls disabled and a clear reason" {
+    let incoming = std.sync.Channel.new<Command>(1)
+    let outgoing = std.sync.Channel.new<Reply>(2)
+    let p = ready_panel()
+    std.sync.Channel.close(outgoing)
+    dispatch_work(mut p,incoming,outgoing)
+    assert p.report.ended && p.latest == .SessionLost
+    assert p.show && !enabled(p,.Max) && !enabled(p,.Auto)
+    assert incoming.try_recv() is .Err(_)
+    activate(mut p,.Exit)
+    assert p.closed
+    std.sync.Channel.release(move incoming)
+    std.sync.Channel.release(move outgoing)
+}
+priv fn serve_vectors(state:std.sync.Mutex<Vector>,incoming:std.sync.Channel<Command>,outgoing:std.sync.Channel<Reply>) -> Notice {
+    provide { Vectors(state) } { serve(incoming,outgoing) }
+}

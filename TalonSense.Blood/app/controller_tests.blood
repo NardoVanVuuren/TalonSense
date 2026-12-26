@@ -1,0 +1,351 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+// This layer is reachable only by tests. The product contains no test mode.
+// Replies exercise the same protocol decoder and state transitions as WMI.
+priv struct Vector {
+    mode:u64 = 2
+    fan:u64 = AUTO
+    cpu:u64 = 0
+    gpu:u64 = 0
+    cpu_temp:u64 = 70
+    gpu_temp:u64 = 59
+    cpu_rpm:u64 = 2545
+    gpu_rpm:u64 = 2533
+    supply:Supply = Supply { known:true, ac:true, charge:100 }
+    conflict:bool = false
+    writes:u64 = 0
+    reads:u64 = 0
+    last:u64 = 0
+    first_speed:u64 = 0
+    samples:u64 = 0
+    cold:u64 = 0
+    elapsed:u64 = 0
+    supply_calls:u64 = 0
+    disallow_at:u64 = 0
+    blocked_request:bool = false
+    timeout:bool = false
+    fail_first:bool = false
+    takeover:bool = false
+    drift_fans:bool = false
+    drift_rpm:bool = false
+    drift_auto:bool = false
+    missing_final:bool = false
+    drift_profile:bool = false
+    drift_speed:bool = false
+    mode_reads:u64 = 0
+    fault_once:bool = false
+    no_cpu:bool = false
+    no_auto:bool = false
+    no_max:bool = false
+    no_mode:bool = false
+    unplug:bool = false
+    late:bool = false
+    no_profile:bool = false
+    missing_after:bool = false
+    bad:bool = false
+    auto_attempts:u64 = 0
+    bounce:bool = false
+    illegal:bool = false
+}
+
+priv fn vector(mut v:Vector,op:Method,arg:u64) -> u64 {
+    if !permitted(op,arg) {
+        v.illegal = true
+        return INVALID
+    }
+    if is_write(op) {
+        if v.blocked_request && arg != 0x410009 { return INVALID }
+        v.writes += 1
+        v.last = arg
+        if v.takeover { v.conflict = true }
+        if v.timeout && v.writes == 1 { return UNCERTAIN }
+        if v.fail_first && v.writes == 1 { return 1 }
+        if v.unplug { v.supply.ac = false }
+        if op == .SetMode && !v.no_mode { v.mode = arg / 256 }
+        if op == .SetFans {
+            if arg == 0x410009 {
+                v.auto_attempts += 1
+                if v.no_auto { return 0 }
+            }
+            if arg != 0x820009 || !v.no_max { v.fan = arg / 65536 }
+        }
+        if op == .SetSpeed {
+            if v.first_speed == 0 { v.first_speed = arg }
+            if arg%256 == 4 { v.gpu = arg / 256 }
+            else if v.no_cpu { return 1 }
+            else { v.cpu = arg / 256 }
+        }
+        return 0
+    }
+    v.reads += 1
+    if v.fault_once && v.writes > 0 {
+        v.fault_once = false
+        return 1
+    }
+    if v.bad { return 1 }
+    if op == .ReadMode {
+        if v.writes > 0 {
+            v.mode_reads += 1
+            if v.missing_final && v.mode_reads == 3 { return INVALID }
+            if v.drift_auto && v.fan == AUTO { v.fan = MAX_FANS }
+            if v.drift_rpm && v.fan != AUTO { v.gpu_rpm = 0 }
+            if v.drift_profile && v.mode_reads == 3 { v.mode = QUIET }
+            if v.drift_fans && v.fan == MAX_FANS { v.fan = BOOST }
+            if v.drift_speed && v.fan == BOOST { v.cpu = 37 }
+        }
+        if v.no_profile || (v.missing_after && v.writes > 0) { return 1 }
+        return v.mode * 256
+    }
+    if op == .ReadFans {
+        if v.bounce && v.fan == MAX_FANS && (v.elapsed % 360) == 0 { return AUTO*256 }
+        return v.fan * 256
+    }
+    if op == .ReadSpeed {
+        if arg == 1 { return v.cpu * 256 }
+        return v.gpu * 256
+    }
+    if arg == 0x101 { return v.cpu_temp * 256 }
+    if arg == 0xA01 { return v.gpu_temp * 256 }
+    if arg == 0x201 { return v.cpu_rpm * 256 }
+    if v.samples <= v.cold && v.cold > 0 { return 0 }
+    v.gpu_rpm * 256
+}
+
+priv layer Vectors(state:std.sync.Mutex<Vector>): Firmware {
+    fn transact(op:Method,arg:u64) -> u64 {
+        state.with { mut v => vector(mut v,op,arg) }
+    }
+    fn delay(ms:u32) {
+        state.with { mut v =>
+            v.elapsed += ms.to_u64()
+            if ms == 500 {
+                v.samples += 1
+                if v.late { v.gpu = 40 }
+            }
+        }
+    }
+    fn supply() -> Supply {
+        state.with { mut v =>
+            v.supply_calls += 1
+            if v.supply_calls == v.disallow_at { v.supply.ac = false }
+            v.supply
+        }
+    }
+    fn clock_ms() -> u64 { state.with { mut v => v.elapsed } }
+    fn conflict() -> bool { state.with { mut v => v.conflict } }
+}
+
+test "startup snapshot reads only and never claims an inherited manual mode" {
+    let state = std.sync.Mutex.new(Vector { fan:MAX_FANS })
+    first_snapshot(state)
+    let v = std.sync.Mutex.into_inner(move state)
+    assert v.writes == 0 && v.reads == 6 && !v.illegal
+}
+
+priv fn first_snapshot(state:std.sync.Mutex<Vector>) {
+    let c = Controller {}
+    provide { Vectors(state) } {
+        let r = execute(mut c,Command {})
+        assert r.notice == .Ok && r.data.valid && r.data.profile == 2
+        assert r.data.cpu_rpm == 2545 && r.data.gpu_rpm == 2533 && r.data.gpu_temp == 59
+        assert !r.owns
+        assert execute(mut c,Command { intent:.Quit }).ended
+    }
+}
+
+priv fn check_action(state:std.sync.Mutex<Vector>,mut c:Controller,cmd:Command) -> Reply {
+    provide { Vectors(state) } { execute(mut c,cmd) }
+}
+
+priv fn once(move initial:Vector,cmd:Command) -> (Reply,Vector) {
+    let store = std.sync.Mutex.new(move initial)
+    let c = Controller {}
+    let r = check_action(store,mut c,cmd)
+    (r,std.sync.Mutex.into_inner(move store))
+}
+
+priv fn boost(cpu:u64,gpu:u64) -> Command { Command { intent:.Boost,cpu,gpu } }
+priv fn profile(mode:u64) -> Command { Command { intent:.Power,mode } }
+
+test "only five writable profiles and three paired fan modes" {
+    for n in 0..256 {
+        let ok = n == 0 || n == 1 || n == 4 || n == 5 || n == 6
+        assert permitted(.SetMode,n*256+11) == ok
+        assert !permitted(.SetMode,n*256+12)
+        assert permitted(.SetFans,n*65536+9) == (n == 65 || n == 130 || n == 195)
+        for id in 0..256 {
+            let speed = (id == 1 || id == 4) && n >= 25 && n <= 95
+            assert permitted(.SetSpeed,n*256+id) == speed
+        }
+    }
+    assert !permitted(.SetSpeed,0x100003201)
+    assert !permitted(.SetMode,0x20B)
+    assert !permitted(.ReadSpeed,2)
+    assert !permitted(.ReadSensor,0x102)
+    assert !permitted(.ReadMode,0)
+    assert decoded(.ReadMode,11,512) == DEFAULT_MODE
+    assert decoded(.ReadMode,11,768) == INVALID
+    assert decoded(.ReadFans,9,0xC100) == INVALID
+    assert decoded(.ReadSensor,0x201,12001*256) == INVALID
+    assert decoded(.ReadSensor,0x101,121*256) == INVALID
+    assert decoded(.ReadSpeed,4,101*256) == INVALID
+    assert decoded(.ReadSensor,0x601,1) == INVALID
+    assert decoded(.ReadSensor,0x601,0x100000000) == INVALID
+}
+
+test "AC, battery and charge gates" {
+    for charge in 0..256 {
+        let ac = Supply { known:true, ac:true, charge }
+        let battery = Supply { known:true, charge }
+        let powered = charge >= 40 && charge <= 100
+        assert ready(ac) == powered && !ready(battery)
+        assert selectable(BALANCED,battery) && selectable(BALANCED,ac)
+        assert selectable(ECO,battery) && !selectable(ECO,ac)
+        assert !selectable(DEFAULT_MODE,ac)
+        assert selectable(QUIET,ac) == powered && selectable(TURBO,ac) == powered
+        assert !selectable(PERFORMANCE,battery)
+        assert !selectable(BALANCED,Supply { ac:true, charge })
+    }
+}
+
+test "preflight refusals never write" {
+    let cmds:[Command;5] = [profile(TURBO),profile(PERFORMANCE),profile(QUIET),boost(25,95),Command { intent:.Max }]
+    for cmd in cmds {
+        let (r,a) = once(Vector { conflict:true },cmd)
+        assert r.notice == .Conflict && a.writes == 0
+        let (low,b) = once(Vector { supply:Supply { known:true,ac:true,charge:39 } },cmd)
+        assert low.notice == .PowerRequired && b.writes == 0
+        let (unknown,c) = once(Vector { supply:Supply {} },cmd)
+        assert unknown.notice == .PowerRequired && c.writes == 0
+    }
+    let invalid:[Command;5] = [profile(2),profile(ECO),boost(24,55),boost(55,96),profile(INVALID)]
+    for cmd in invalid {
+        let (r,v) = once(Vector {},cmd)
+        assert r.notice != .Ok && v.writes == 0
+    }
+    let (bad,x) = once(Vector { fan:0xC1 },Command { intent:.Max })
+    assert bad.notice == .ReadFailed && x.writes == 0 && !bad.data.valid
+}
+
+test "temperature thresholds and manual exceptions" {
+    let cmds:[Command;2] = [profile(5),boost(55,65)]
+    for cmd in cmds {
+        let (a,x) = once(Vector { cpu_temp:97 },cmd)
+        assert a.notice == .Hot && x.writes == 0
+        let (b,y) = once(Vector { gpu_temp:88 },cmd)
+        assert b.notice == .Hot && y.writes == 0
+        let (d,z) = once(Vector { gpu_temp:0 },cmd)
+        assert d.notice == .Hot && z.writes == 0
+        let (e,w) = once(Vector { cpu_temp:96, gpu_temp:87 },cmd)
+        assert e.notice == .Ok && w.writes > 0
+    }
+    let (m,_) = once(Vector { cpu_temp:99 },Command { intent:.Max })
+    assert m.owns && m.notice == .Ok
+    let (r,v) = once(Vector { conflict:true, supply:Supply {},fan:MAX_FANS,cpu_temp:0 },Command { intent:.Automatic })
+    assert r.notice == .Ok && v.fan == AUTO
+}
+
+test "all profiles read back, battery fallback and ignored requests" {
+    let modes:[u64;4] = [0,1,4,5]
+    for m in modes {
+        let (r,v) = once(Vector {},profile(m))
+        assert r.notice == .Ok && r.data.profile.to_u64() == m && v.writes == 1 && v.elapsed == 360
+    }
+    let (eco,_) = once(Vector { supply:Supply { known:true,ac:false,charge:33 } },profile(ECO))
+    assert eco.data.profile == 6 && eco.notice == .Ok
+    let (a,x) = once(Vector { unplug:true,mode:0 },profile(4))
+    assert a.notice == .ProfileRestored && x.mode == BALANCED && x.writes == 2
+    let (b,y) = once(Vector { no_mode:true,mode:0 },profile(4))
+    assert b.notice == .ProfileRestored && y.mode == 0 && y.writes == 2
+    let (d,z) = once(Vector { no_mode:true },profile(4))
+    assert d.notice == .ProfileRecoveryFailed && z.mode == DEFAULT_MODE
+}
+
+test "GPU goes first, no repeat initialization and tachometers must settle" {
+    let (a,v) = once(Vector { cold:8,gpu_rpm:900,supply:Supply { known:true,ac:true,charge:40 } },boost(25,95))
+    assert a.owns && a.data.cpu_boost == 25 && a.data.gpu_boost == 95
+    assert v.first_speed == 95*256+4 && v.last == 25*256+1 && v.writes == 3 && !v.illegal
+    assert v.samples == 10 && v.elapsed == 5360
+    let (b,x) = once(Vector { fan:BOOST },boost(55,65))
+    assert b.notice == .Ok && x.writes == 2 && x.samples == 4
+    let (d,y) = once(Vector { cold:9 },boost(55,65))
+    assert d.notice == .AutoRestored && !d.owns && y.samples == 10
+}
+
+test "failed movement, transient match and lost supply recover to Auto" {
+    let failures:[Vector;7] = [
+        Vector { gpu_rpm:899 },Vector { cpu_rpm:899 }, Vector { gpu_rpm:12001 },
+        Vector { unplug:true },Vector { no_max:true },Vector { bounce:true },Vector { cold:10 },
+    ]
+    for f in failures {
+        let (r,v) = once(f.clone(),Command { intent:.Max })
+        assert !r.owns && r.notice == .AutoRestored && v.fan == AUTO && v.auto_attempts == 1
+    }
+}
+
+test "partial boost, late mismatch and refresh failure restore Auto" {
+    let (a,v) = once(Vector { no_cpu:true },boost(55,65))
+    assert a.notice == .AutoRestored && v.gpu == 65 && v.cpu == 0 && v.fan == AUTO
+    let (b,w) = once(Vector { late:true },boost(55,65))
+    assert b.notice == .AutoRestored && !b.owns && w.samples == 4
+    let (d,x) = once(Vector { missing_after:true },boost(55,65))
+    assert d.notice == .AutoRestored && !d.data.valid && x.fan == AUTO
+}
+
+test "failed Auto retains ownership and blocks quit until verified" {
+    let store = std.sync.Mutex.new(Vector {})
+    let c = Controller {}
+    assert check_action(store,mut c,Command { intent:.Max }).owns
+    store.with { mut v =>
+        v.no_profile = true
+        v.no_auto = true
+    }
+    let refresh = check_action(store,mut c,Command {})
+    assert !refresh.data.valid && refresh.owns
+    let failed = check_action(store,mut c,Command { intent:.Quit })
+    assert !failed.ended && failed.owns && failed.notice == .AutoFailed
+    assert store.with { mut v => v.auto_attempts } == 3
+    store.with { mut v => v.no_auto = false }
+    assert check_action(store,mut c,Command { intent:.Quit }).ended
+    let v = std.sync.Mutex.into_inner(move store)
+    assert v.auto_attempts == 4 && v.fan == AUTO && !c.owns
+}
+
+test "a malformed first acknowledgement stops verification immediately" {
+    let (r,v) = once(Vector { fault_once:true },Command { intent:.Max })
+    assert r.notice == .AutoRestored && !r.owns && v.fan == AUTO
+    assert v.elapsed == 520 && v.auto_attempts == 1 && v.writes == 2
+    let (s,w) = once(Vector { mode:BALANCED, fault_once:true },profile(PERFORMANCE))
+    assert s.notice == .ProfileRestored && w.mode == BALANCED
+    assert w.elapsed == 520 && w.writes == 2
+}
+
+test "a lost supply recovers only owned requests, with bounded retries" {
+    let store = std.sync.Mutex.new(Vector {})
+    let c = Controller {}
+    assert check_action(store,mut c,boost(50,70)).owns
+    store.with { mut v =>
+        v.supply.ac = false
+        v.no_auto = true
+    }
+    let r = check_action(store,mut c,Command { intent:.SupplyChange })
+    assert r.notice == .AutoFailed && r.owns && c.recovery_failed
+    for _ in 0..12 { assert check_action(store,mut c,Command {}).owns }
+    assert store.with { mut v => v.auto_attempts } == 3
+    store.with { mut v => v.no_auto = false }
+    let a = check_action(store,mut c,Command { intent:.Automatic })
+    assert a.notice == .Ok && !a.owns && !c.recovery_failed
+    let result = std.sync.Mutex.into_inner(move store)
+    assert result.auto_attempts == 4
+    let (s,v) = once(Vector { fan:BOOST, cpu:70, gpu:40, supply:Supply { known:true,ac:false,charge:5 } },Command { intent:.SupplyChange })
+    assert !s.owns && v.writes == 0 && s.data.valid
+}
+
+test "no settings at launch even with conflicting, missing or unusual data" {
+    let cases:[Vector;4] = [Vector { bad:true },Vector { mode:INVALID/256 },Vector { fan:BOOST,cpu:0,gpu:100 },Vector { conflict:true }]
+    for device in cases {
+        let (r,v) = once(device.clone(),Command {})
+        assert !r.owns && !v.illegal && v.writes == 0
+    }
+}

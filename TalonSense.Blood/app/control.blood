@@ -1,0 +1,231 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+// One worker, one transaction at a time. Only a confirmed Auto releases
+// the restoration obligation created by a manual fan request.
+@derive(Copy)
+priv struct Controller {
+    owns:bool = false
+    recovery_failed:bool = false
+    uncertain:bool = false
+}
+
+priv fn thermal_ok() -> bool needs { Firmware } {
+    cool(get_value(.ReadSensor,0x101),get_value(.ReadSensor,0xA01))
+}
+
+@derive(Copy,Eq)
+priv enum Confirmation { Matches, Pending, Fault }
+
+priv fn compare_value(value:u64,want:u64) -> Confirmation {
+    if value == INVALID { return .Fault }
+    if value == want { .Matches } else { .Pending }
+}
+
+priv fn observed(profile:bool,target:u64,cpu:u64,gpu:u64) -> Confirmation needs { Firmware } {
+    if profile { return compare_value(get_value(.ReadMode,11),target) }
+    let fan = compare_value(get_value(.ReadFans,9),target)
+    if fan != .Matches || target != BOOST { return fan }
+    let c = compare_value(get_value(.ReadSpeed,1),cpu)
+    if c != .Matches { return c }
+    compare_value(get_value(.ReadSpeed,4),gpu)
+}
+
+priv fn confirm(profile:bool,target:u64,cpu:u64,gpu:u64) -> bool needs { Firmware } {
+    for _ in 0..10 {
+        Firmware.delay(160)
+        let first = observed(profile,target,cpu,gpu)
+        if first == .Fault { return false }
+        if first == .Matches {
+            Firmware.delay(200)
+            let second = observed(profile,target,cpu,gpu)
+            if second == .Fault { return false }
+            if second == .Matches { return true }
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct ProfileChange { before:u64 = INVALID, fallback:u64 = INVALID, uncertain:bool = false }
+
+priv fn write_profile(mut change:ProfileChange,m:u64) -> Notice needs { Firmware } {
+    if !writable_mode(m) { return .Invalid }
+    if Firmware.conflict() { return .Conflict }
+    if !selectable(m,Firmware.supply()) { return .PowerRequired }
+    let result = request(.SetMode,m*256+11)
+    // INVALID here means the adapter refused the request before invoking WMI.
+    if result == INVALID { return .Unavailable }
+    if result == UNCERTAIN { change.uncertain = true }
+    if result == 0 && confirm(true,m,0,0) { .Ok } else { .ReadFailed }
+}
+
+// A previously accepted profile may now be unsafe. Reapply the gates even
+// when rolling back. Never claim success if a timed-out command can land late.
+priv fn rollback(mut change:ProfileChange) -> Notice needs { Firmware } {
+    if Firmware.conflict() { return .ProfileRecoveryFailed }
+    let previous = change.before
+    let eligible = !change.uncertain && selectable(previous,Firmware.supply())
+        && (!advanced(previous) || thermal_ok())
+    let target = if eligible && selectable(previous,Firmware.supply()) { previous } else { BALANCED }
+    change.fallback = target
+    if write_profile(mut change,target) != .Ok || change.uncertain || !selectable(target,Firmware.supply()) {
+        return .ProfileRecoveryFailed
+    }
+    .ProfileRestored
+}
+
+priv fn change_power(mut change:ProfileChange,target:u64) -> Notice needs { Firmware } {
+    if !writable_mode(target) { return .Invalid }
+    if Firmware.conflict() { return .Conflict }
+    change.before = get_value(.ReadMode,11)
+    if change.before == INVALID { return .ReadFailed }
+    if !selectable(target,Firmware.supply()) { return .PowerRequired }
+    if advanced(target) && !thermal_ok() { return .Hot }
+    if !selectable(target,Firmware.supply()) { return .PowerRequired }
+    let result = write_profile(mut change,target)
+    if result == .Ok && selectable(target,Firmware.supply()) { return .Ok }
+    if result != .Ok && result != .ReadFailed { return result }
+    rollback(mut change)
+}
+
+priv fn fan_request(mut control:Controller,op:Method,arg:u64) -> bool needs { Firmware } {
+    let result = request(op,arg)
+    // A local parameter rejection cannot have changed the inherited policy.
+    if result != INVALID && !(op == .SetFans && arg == 0x410009) { control.owns = true }
+    if result == UNCERTAIN { control.uncertain = true }
+    result == 0
+}
+
+priv fn restore(mut control:Controller) -> bool needs { Firmware } {
+    for attempt in 0..3 {
+        if attempt > 0 { Firmware.delay(350) }
+        if fan_request(mut control,.SetFans,0x410009) && confirm(false,AUTO,0,0) {
+            // A late write could supersede Auto. Keep ownership and the
+            // warning until a separate recovery request is verified.
+            if control.uncertain {
+                control.uncertain = false
+                control.recovery_failed = true
+                return false
+            }
+            control.owns = false
+            control.recovery_failed = false
+            return true
+        }
+    }
+    control.uncertain = false
+    control.recovery_failed = true
+    false
+}
+
+priv fn recover(mut control:Controller) -> Notice needs { Firmware } {
+    if restore(mut control) { .AutoRestored } else { .AutoFailed }
+}
+
+priv fn apply_manual(mut control:Controller,previous:u64,target:u64,cpu:u64,gpu:u64) -> bool needs { Firmware } {
+    if target == MAX_FANS {
+        if !fan_request(mut control,.SetFans,0x820009) { return false }
+    } else {
+        // Re-entering Boost resets both channels. GPU must be first.
+        if previous != BOOST && !fan_request(mut control,.SetFans,0xC30009) { return false }
+        if !ready(Firmware.supply()) || Firmware.conflict() || !fan_request(mut control,.SetSpeed,gpu*256+4) { return false }
+        if !ready(Firmware.supply()) || Firmware.conflict() || !fan_request(mut control,.SetSpeed,cpu*256+1) { return false }
+    }
+    if !confirm(false,target,cpu,gpu) { return false }
+    let consecutive:u64 = 0
+    for i in 0..10 {
+        Firmware.delay(500)
+        if !ready(Firmware.supply()) { return false }
+        let c = get_value(.ReadSensor,0x201)
+        let g = get_value(.ReadSensor,0x601)
+        if c == INVALID || g == INVALID { return false }
+        if c >= 900 && g >= 900 { consecutive += 1 } else { consecutive = 0 }
+        if i >= 3 && consecutive >= 2 { return observed(false,target,cpu,gpu) == .Matches && ready(Firmware.supply()) }
+    }
+    false
+}
+
+priv fn change_fans(mut control:Controller,cmd:Command) -> Notice needs { Firmware } {
+    if cmd.intent == .Automatic {
+        if restore(mut control) { return .Ok }
+        return .AutoFailed
+    }
+    if cmd.intent != .Boost && cmd.intent != .Max { return .Invalid }
+    if cmd.intent == .Boost && (!speed_ok(cmd.cpu) || !speed_ok(cmd.gpu)) { return .Invalid }
+    if Firmware.conflict() { return .Conflict }
+    if !ready(Firmware.supply()) { return .PowerRequired }
+    if cmd.intent == .Boost && !thermal_ok() { return .Hot }
+    let previous = get_value(.ReadFans,9)
+    if previous == INVALID { return .ReadFailed }
+    if !ready(Firmware.supply()) { return .PowerRequired }
+    if Firmware.conflict() { return .Conflict }
+    let target = if cmd.intent == .Boost { BOOST } else { MAX_FANS }
+    if apply_manual(mut control,previous,target,cmd.cpu,cmd.gpu) { return .Ok }
+    if !control.owns { return .Unavailable }
+    recover(mut control)
+}
+
+priv fn manual_matches(cmd:Command,d:Readings) -> bool {
+    if !d.valid || d.cpu_rpm < 900 || d.gpu_rpm < 900 { return false }
+    if cmd.intent == .Max { return d.fans.to_u64() == MAX_FANS }
+    d.fans.to_u64() == BOOST && d.cpu_boost.to_u64() == cmd.cpu && d.gpu_boost.to_u64() == cmd.gpu
+}
+
+priv fn execute(mut control:Controller,cmd:Command) -> Reply needs { Firmware } {
+    if cmd.intent == .Quit {
+        if control.owns && !restore(mut control) { return Reply { owns:true, notice:.AutoFailed } }
+        return Reply { ended:true, notice:.Ok }
+    }
+    let profile = ProfileChange {}
+    let had_manual = control.owns
+    let status:Notice = if control.recovery_failed && cmd.intent != .Automatic { .AutoFailed }
+        else if cmd.intent == .Power { change_power(mut profile,cmd.mode) }
+        else if cmd.intent == .Automatic || cmd.intent == .Max || cmd.intent == .Boost { change_fans(mut control,cmd) }
+        else { .Ok }
+    let supply = Firmware.supply()
+    if control.owns && !ready(supply) && !control.recovery_failed {
+        status = if restore(mut control) { .Disconnected } else { .AutoFailed }
+    }
+    let when = Firmware.clock_ms()
+    let data = snapshot()
+    // Verification includes the exact snapshot shown in the panel.
+    let lost_manual = status == .Ok && cmd.intent == .Power && control.owns && !data.valid
+    if status == .Ok && cmd.intent == .Power
+        && (!data.valid || data.profile.to_u64() != cmd.mode || !selectable(cmd.mode,Firmware.supply())) {
+        status = rollback(mut profile)
+        when = Firmware.clock_ms()
+        data = snapshot()
+    }
+    if status == .ProfileRestored && (!data.valid || data.profile.to_u64() != profile.fallback) {
+        status = .ProfileRecoveryFailed
+    }
+    if status == .Ok && (cmd.intent == .Max || cmd.intent == .Boost) && !manual_matches(cmd,data) {
+        status = recover(mut control)
+        when = Firmware.clock_ms()
+        data = snapshot()
+    }
+    if lost_manual {
+        if !restore(mut control) { status = .AutoFailed }
+        else if status != .ProfileRecoveryFailed { status = .AutoRestored }
+        when = Firmware.clock_ms()
+        data = snapshot()
+    }
+    if !data.valid && status == .Ok { status = .ReadFailed }
+    supply = Firmware.supply()
+    if control.owns && !ready(supply) && !control.recovery_failed {
+        status = if restore(mut control) { .Disconnected } else { .AutoFailed }
+        when = Firmware.clock_ms()
+        data = snapshot()
+        supply = Firmware.supply()
+    }
+    let verified_auto = (lost_manual && !control.owns) || (cmd.intent == .Automatic && status == .Ok)
+        || status == .AutoRestored || status == .Disconnected
+    if verified_auto && data.valid && data.fans.to_u64() != AUTO {
+        control.owns = had_manual || cmd.intent == .Max || cmd.intent == .Boost
+        control.recovery_failed = true
+        status = .AutoFailed
+    }
+    if control.owns && !control.recovery_failed && data.valid && data.fans.to_u64() == AUTO
+        && confirm(false,AUTO,0,0) { control.owns = false }
+    Reply { data,supply,notice:status,owns:control.owns,sampled_at:when }
+}

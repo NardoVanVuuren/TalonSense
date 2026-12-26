@@ -1,0 +1,93 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+priv fn background(c:Canvas) needs { Gdi } {
+    let _ = Gdi.clear(c.g,0xff10141c)
+    rounded(c,-2.0,-2.0,516.0,540.0,1.0)
+    fade(c,point(0.0,-4.0),point(0.0,540.0),0xff101722,0xff090d13)
+    corona(c,135.0,167.0,MINT)
+    corona(c,377.0,167.0,AZURE)
+    brand(c,35.0,32.0,29.0,0.0,MINT)
+    label(c,56.0,31.0,180.0,"TalonSense",c.title,PAPER,0)
+}
+
+priv fn surface(c:Canvas,p:Panel) needs { Ui,Gdi } {
+    if c.back_old == 0 || Ui.blit(c.dc,0,0,c.width,c.height,c.backdrop,0,0,0xCC0020) == 0 {
+        background(c)
+    }
+    airstream(c,p.pulse)
+    let d = p.report.data
+    dial(c,135.0,p.cpu_phase,p.cpu_arc,d.cpu_temp,d.cpu_rpm,fresh(p),true)
+    dial(c,377.0,p.gpu_phase,p.gpu_arc,d.gpu_temp,d.gpu_rpm,fresh(p),false)
+    header(c,p)
+    if p.editor { edit_controls(c,p) } else { controls(c,p) }
+    footer(c,p)
+}
+
+priv fn explanation(n:Notice) -> str {
+    match n {
+        .Ok => "Predator PHN16S-71",
+        .Admin => "Open TalonSense as administrator.",
+        .Duplicate => "Another controller has the device open.",
+        .Unavailable => "Windows could not open Acer WMI.",
+        .WrongMachine => "Requires Predator PHN16S-71 with BIOS V1.26.",
+        .Ambiguous => "Expected one active Acer gaming device.",
+        .Conflict => "Close the other Acer fan utility and reopen.",
+        .ReadFailed => "Acer telemetry unavailable. Retrying.",
+        .Invalid => "Unsupported request. No change sent.",
+        .PowerRequired => "Check the charger and battery level.",
+        .Hot => "Check temperatures. Use Auto or Max.",
+        .ProfileRestored => "Profile change failed. Check the restored mode.",
+        .ProfileRecoveryFailed => "Power recovery failed. Verify the profile.",
+        .AutoRestored => "Change failed. Restored automatic cooling.",
+        .AutoFailed => "Auto failed. Retry Auto before quitting.",
+        .Disconnected => "Power changed. Restored Auto.",
+        .NotReady => "Connecting to Acer...",
+        .MethodSchema => "This Acer interface has a different signature.",
+        .SessionLost => "Cooling service stopped. Reopen TalonSense.",
+    }
+}
+
+priv fn progress(intent:Intent) -> str {
+    match intent {
+        .Power => "Verifying the power profile...",
+        .Automatic => "Restoring automatic cooling...",
+        .Quit => "Closing the controller safely...",
+        .Boost => "Checking both fans...",
+        .Max => "Checking both fans...",
+        _ => "Reading Acer sensors...",
+    }
+}
+
+priv fn state_text(p:Panel) -> str {
+    if p.report.ended { return explanation(p.latest) }
+    if p.wants_quit { return progress(.Quit) }
+    if p.pending { return progress(p.next.intent) }
+    if writing(p) { return progress(p.sent) }
+    if p.latest == .ProfileRestored && fresh(p) {
+        let mode = profile_name(p.report.data.profile.to_u64())
+        return "Power change failed. Restored $mode."
+    }
+    if p.latest == .Ok && !fresh(p) { return "Waiting for a fresh reading..." }
+    if p.latest == .Ok && p.now < p.message_until { return "Verified by the laptop" }
+    explanation(p.latest)
+}
+
+priv fn footer(c:Canvas,p:Panel) needs { Gdi } {
+    line(c,20.0,486.0,492.0,486.0,0xff232c39,0.9)
+    let tint = if writing(p) || p.latest == .NotReady { AZURE }
+        else if p.latest != .Ok || !fresh(p) { AMBER } else { MINT }
+    if writing(p) || p.latest == .NotReady {
+        arc(c,27.0,509.0,5.0,p.pulse*158.0,224.0,tint,1.7)
+    } else {
+        disc(c,27.0,509.0,6.0,alpha(tint,28))
+        disc(c,27.0,509.0,3.1,tint)
+    }
+    let fg = if tint == AMBER { AMBER } else { MUTED }
+    label(c,39.0,508.5,382.0,state_text(p),c.regular,fg,0)
+    hot_key(c,p,.Exit)
+    let accent = if p.hot == .Exit { PAPER } else { MUTED }
+    arc(c,444.0,509.0,6.0,-55.0,290.0,accent,1.5)
+    line(c,444.0,501.5,444.0,508.0,accent,1.5)
+    label(c,455.0,508.5,42.0,"Quit",c.button,accent,0)
+}

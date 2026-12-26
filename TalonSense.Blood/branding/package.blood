@@ -1,0 +1,13 @@
+Package {
+    name: "branding"
+    version: "0.2.1"
+    entry: "branding.main"
+    ffi: Ffi {
+        symbols: [
+            "BeginUpdateResourceA",
+            "UpdateResourceA",
+            "EndUpdateResourceA"
+        ]
+        windows: Link { libs: ["kernel32"] }
+    }
+}

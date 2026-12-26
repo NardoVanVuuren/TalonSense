@@ -1,0 +1,281 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+test "a double click on Boost or Cancel never sends a setting" {
+    let p = ready_panel()
+    for x in 180..332 {
+        p.editor = false
+        let first = hit(p,x.to_f64(),449.0)
+        assert first == .Boost
+        activate(mut p,first)
+        let second = hit(p,x.to_f64(),449.0)
+        activate(mut p,second)
+        assert !p.pending
+    }
+    let z = zone(.Cancel,false)
+    p.editor = true
+    activate(mut p,.Cancel)
+    let again = hit(p,z.x+z.w/2.0,z.y+z.h/2.0)
+    activate(mut p,again)
+    assert !p.pending
+}
+
+test "an explicit Auto request survives Quit even without fan ownership" {
+    let p = ready_panel()
+    p.report.data.fans = MAX_FANS.to_u8()
+    p.busy = true
+    enqueue(mut p,Command { intent:.Automatic })
+    activate(mut p,.Exit)
+    assert p.wants_quit && p.next.intent == .Automatic
+    p.sent = .Automatic
+    p.pending = false
+    received(mut p,Reply { notice:.AutoFailed })
+    assert !p.wants_quit && p.show && !p.closed && !p.pending
+}
+
+test "rollback never reissues an advanced profile while hot or missing telemetry" {
+    for temp in [0u64,97,105] {
+        let (r,v) = once(Vector { mode:TURBO,cpu_temp:temp,fail_first:true },profile(BALANCED))
+        assert r.notice == .ProfileRestored && v.mode == BALANCED
+        assert v.last == 0x10B && v.writes == 2
+    }
+}
+
+test "a controller appearing during a profile request prevents a second write" {
+    let (r,v) = once(Vector { mode:PERFORMANCE,fail_first:true,takeover:true },profile(BALANCED))
+    assert r.notice == .ProfileRecoveryFailed && v.writes == 1
+}
+
+test "manual confirmation cannot outlive a contradictory final reading" {
+    let (a,x) = once(Vector { drift_fans:true },Command { intent:.Max })
+    assert a.notice == .AutoRestored && !a.owns && x.fan == AUTO
+    let (b,y) = once(Vector { drift_speed:true },boost(55,65))
+    assert b.notice == .AutoRestored && !b.owns && y.fan == AUTO
+}
+
+test "a contradictory final power reading recovers the previous profile" {
+    let (r,v) = once(Vector { mode:BALANCED,drift_profile:true },profile(PERFORMANCE))
+    assert r.notice == .ProfileRestored && v.mode == BALANCED && r.data.profile == 1
+}
+
+test "uncertain Auto blocks new changes and survives later telemetry errors" {
+    let store = std.sync.Mutex.new(Vector {})
+    let c = Controller {}
+    assert check_action(store,mut c,Command { intent:.Max }).owns
+    store.with { mut v => v.no_auto = true }
+    assert check_action(store,mut c,Command { intent:.Automatic }).notice == .AutoFailed
+    let p = check_action(store,mut c,profile(PERFORMANCE))
+    assert p.notice == .AutoFailed && p.owns
+    store.with { mut v => v.bad = true }
+    assert check_action(store,mut c,Command {}).notice == .AutoFailed
+    let v = std.sync.Mutex.into_inner(move store)
+    assert v.writes == 4 && v.auto_attempts == 3
+}
+
+test "unavailable temperatures are not real zero readings in accessible title" {
+    let p = ready_panel()
+    p.report.data.cpu_temp = 0
+    assert title_text(p) == "TalonSense - CPU -- C / 2545 RPM - GPU 59 C / 2533 RPM - Balanced / Auto"
+}
+
+test "Auto already in flight is verified before continuing Quit" {
+    let p = ready_panel()
+    p.busy = true
+    p.sent = .Automatic
+    activate(mut p,.Exit)
+    assert p.wants_quit && !p.pending
+    let result = p.report
+    received(mut p,result)
+    assert p.pending && p.next.intent == .Quit && !p.closed
+}
+
+test "a late report cannot make an old temperature fresh" {
+    let p = ready_panel()
+    p.now = 50000
+    let old = p.report
+    received(mut p,old)
+    assert !fresh(p) && !enabled(p,.Max)
+    assert enabled(p,.Auto)
+}
+
+test "unusual boost values are normalized before a user edit" {
+    assert draft(0) == 25 && draft(100) == 95
+    for n in 25..96 { assert draft(n)%5 == 0 && speed_ok(draft(n)) }
+}
+
+priv fn guard_once(state:std.sync.Mutex<Vector>,mut ctrl:Controller) -> Reply {
+    provide { Vectors(state) } { watch_power(mut ctrl) }
+}
+
+test "power recovery does not depend on a window message or sensor polling" {
+    let state = std.sync.Mutex.new(Vector { fan:MAX_FANS })
+    let ctrl = Controller { owns:true }
+    for _ in 0..10 { assert !guard_once(state,mut ctrl).power_event }
+    assert state.with { mut v => v.reads == 0 && v.writes == 0 }
+    state.with { mut v => v.supply.ac = false }
+    let result = guard_once(state,mut ctrl)
+    assert result.power_event && !result.owns && result.notice == .Disconnected
+    let v = std.sync.Mutex.into_inner(move state)
+    assert v.fan == AUTO && v.writes == 1 && v.reads == 2
+}
+
+test "a failed power recovery stays idle until the next deliberate Auto" {
+    let state = std.sync.Mutex.new(Vector { fan:MAX_FANS,no_auto:true,supply:Supply {} })
+    let ctrl = Controller { owns:true }
+    assert guard_once(state,mut ctrl).notice == .AutoFailed
+    let reads = state.with { mut v => v.reads }
+    for _ in 0..10 { assert !guard_once(state,mut ctrl).power_event }
+    let v = std.sync.Mutex.into_inner(move state)
+    assert v.reads == reads && v.auto_attempts == 3
+}
+
+test "a background power event cannot consume the user's in-flight response" {
+    let p = ready_panel()
+    p.busy = true
+    p.sent = .Refresh
+    received(mut p,Reply { power_event:true,notice:.AutoFailed,owns:true })
+    assert p.busy && p.show && !p.editor
+    assert !enabled(p,.Boost) && !enabled(p,.Performance)
+}
+
+test "a timed out fan change retains ownership through a delayed completion" {
+    let state = std.sync.Mutex.new(Vector { timeout:true })
+    let ctrl = Controller {}
+    let first = check_action(state,mut ctrl,Command { intent:.Max })
+    assert first.notice == .AutoFailed && first.owns
+    state.with { mut v => v.fan = MAX_FANS }
+    let late = check_action(state,mut ctrl,Command {})
+    assert late.notice == .AutoFailed && late.owns
+    let retry = check_action(state,mut ctrl,Command { intent:.Automatic })
+    assert retry.notice == .Ok && !retry.owns && !ctrl.recovery_failed
+    let v = std.sync.Mutex.into_inner(move state)
+    assert v.fan == AUTO && v.auto_attempts == 2
+}
+
+test "a timed out profile write never reports confirmed recovery" {
+    let (r,v) = once(Vector { timeout:true,mode:TURBO },profile(QUIET))
+    assert r.notice == .ProfileRecoveryFailed && v.mode == BALANCED
+}
+
+test "exact manufacturer model and BIOS are required together" {
+    provide { std.Unsafe } {
+        provide { Com } {
+            let a = bstr("Acer")
+            let b = bstr("Predator PHN16S-71")
+            let c = bstr("V1.26")
+            let other = bstr("AcerX")
+            let similar = bstr("Predator PHN16-71")
+            let updated = bstr("V1.27")
+            defer Com.free(a)
+            defer Com.free(b)
+            defer Com.free(c)
+            defer Com.free(other)
+            defer Com.free(similar)
+            defer Com.free(updated)
+            assert identity_ok(a,b,c)
+            assert !identity_ok(other,b,c)
+            assert !identity_ok(a,similar,c)
+            assert !identity_ok(a,b,updated)
+            assert !identity_ok(0,b,c) && !identity_ok(a,0,c) && !identity_ok(a,b,0)
+        }
+    }
+}
+
+test "WMI types distinguish every command from every query" {
+    let reads:[Method;4] = [.ReadMode,.ReadFans,.ReadSpeed,.ReadSensor]
+    for op in reads { assert input_kind(op) == 19 && output_kind(op) == 21 }
+    let writes:[Method;3] = [.SetMode,.SetFans,.SetSpeed]
+    for op in writes { assert input_kind(op) == 21 && output_kind(op) == 19 }
+    for raw in [0x100000001u64,0x100000104,0x100410009,INVALID] {
+        for op in writes { assert !permitted(op,raw) }
+        for op in reads { assert !permitted(op,raw) }
+    }
+}
+
+test "all 225 panel Boost combinations produce the paired readback" {
+    for i in 0..15 {
+        for j in 0..15 {
+            let cpu = 25+5*i
+            let gpu = 25+5*j
+            let (r,v) = once(Vector {},boost(cpu,gpu))
+            assert !v.illegal && v.writes == 3 && v.first_speed == 256*gpu+4
+            assert r.notice == .Ok && r.owns && manual_matches(boost(cpu,gpu),r.data)
+        }
+    }
+}
+
+test "a final preflight refusal cannot trigger a speculative rollback" {
+    let (r,v) = once(Vector { mode:BALANCED,disallow_at:3 },profile(TURBO))
+    assert r.notice == .PowerRequired && v.writes == 0
+    let (other,x) = once(Vector { blocked_request:true },profile(TURBO))
+    assert other.notice == .Unavailable && x.writes == 0
+}
+
+test "a pending click expires even without a new reply" {
+    let incoming = std.sync.Channel.new<Command>(1)
+    let outgoing = std.sync.Channel.new<Reply>(2)
+    let p = ready_panel()
+    activate(mut p,.Max)
+    assert p.pending
+    p.now += 8200
+    dispatch_work(mut p,incoming,outgoing)
+    assert !p.pending && !writing(p)
+    let item = incoming.try_recv()
+    if item is .Ok(cmd) { assert cmd.intent == .Refresh }
+    std.sync.Channel.release(move incoming)
+    std.sync.Channel.release(move outgoing)
+}
+
+test "a change in power during the final manual snapshot is handled immediately" {
+    let (r,v) = once(Vector { disallow_at:9 },Command { intent:.Max })
+    assert r.notice == .Disconnected && !r.owns && v.fan == AUTO
+    assert v.auto_attempts == 1
+}
+
+test "a final tachometer drop cancels manual success" {
+    let commands:[Command;2] = [Command { intent:.Max },boost(30,90)]
+    for cmd in commands {
+        let (r,v) = once(Vector { drift_rpm:true },cmd)
+        assert r.notice == .AutoRestored && !r.owns
+        assert v.fan == AUTO && v.auto_attempts == 1
+    }
+}
+
+test "missing final profile telemetry is recovered and rechecked" {
+    let (r,v) = once(Vector { missing_final:true,mode:BALANCED },profile(PERFORMANCE))
+    assert r.notice == .ProfileRestored && v.writes == 2 && v.mode == BALANCED
+}
+
+test "a final contradictory Auto reading retains the obligation" {
+    let store = std.sync.Mutex.new(Vector {})
+    let c = Controller {}
+    assert check_action(store,mut c,Command { intent:.Max }).owns
+    store.with { mut v => v.drift_auto = true }
+    let reply = check_action(store,mut c,Command { intent:.Automatic })
+    assert reply.owns && reply.notice == .AutoFailed && c.recovery_failed
+    store.with { mut v => v.drift_auto = false }
+    assert check_action(store,mut c,Command { intent:.Automatic }).notice == .Ok
+    let result = std.sync.Mutex.into_inner(move store)
+    assert result.auto_attempts == 2 && !c.owns
+}
+
+test "the adapter refusing the first manual request does not reset inherited fans" {
+    let (a,x) = once(Vector { fan:BOOST,cpu:50,gpu:60,blocked_request:true },boost(90,90))
+    assert a.notice == .Unavailable && !a.owns && x.writes == 0 && x.fan == BOOST
+    let (b,y) = once(Vector { blocked_request:true },Command { intent:.Max })
+    assert b.notice == .Unavailable && !b.owns && y.writes == 0
+}
+
+test "missing profile telemetry also restores fans owned by this session" {
+    let store = std.sync.Mutex.new(Vector { mode:BALANCED })
+    let c = Controller {}
+    assert check_action(store,mut c,Command { intent:.Max }).owns
+    store.with { mut v =>
+        v.mode_reads = 0
+        v.writes = 0
+        v.missing_final = true
+    }
+    let response = check_action(store,mut c,profile(TURBO))
+    let result = std.sync.Mutex.into_inner(move store)
+    assert !response.owns && result.auto_attempts == 1 && result.mode == BALANCED
+}

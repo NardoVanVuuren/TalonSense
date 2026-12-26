@@ -1,0 +1,162 @@
+namespace talon
+
+// SPDX-License-Identifier: GPL-3.0-only
+priv fn caption(k:Key) -> str {
+    match k {
+        .Quiet => "Quiet",
+        .Balanced => "Balanced",
+        .Turbo => "Turbo",
+        .Performance => "Performance",
+        .Eco => "Eco",
+        .Auto => "Auto",
+        .Boost => "Boost",
+        .Max => "Max",
+        .Apply => "Apply Boost",
+        .Cancel => "Cancel",
+        .Exit => "Quit",
+        _ => "",
+    }
+}
+
+priv fn focus_ring(c:Canvas,p:Panel,k:Key) needs { Gdi } {
+    if p.focus == k {
+        let z = zone(k,battery(p))
+        tile(c,z.x-2.5,z.y-2.5,z.w+5.0,z.h+5.0,12.0,0,0xffccf1ff)
+    }
+}
+
+priv fn hot_key(c:Canvas,p:Panel,key:Key) needs { Gdi } {
+    let z = zone(key,battery(p))
+    if key == p.hot || key == p.down {
+        let color = if key == p.down { 0xff354052 } else { 0xff222d3b }
+        tile(c,z.x,z.y,z.w,z.h,9.5,color,0)
+    }
+    focus_ring(c,p,key)
+}
+
+priv fn header(c:Canvas,p:Panel) needs { Gdi } {
+    let s = p.report.supply
+    if s.known {
+        let energy = if s.ac { MINT } else if s.charge < 30 { AMBER } else { AZURE }
+        let x:f64 = if s.ac { 330.0 } else { 296.0 }
+        if s.ac {
+            line(c,x+5.0,24.0,x-2.0,33.0,energy,1.9)
+            line(c,x-2.0,33.0,x+5.5,33.0,energy,1.9)
+            line(c,x+5.5,33.0,x+0.5,40.0,energy,1.9)
+        } else {
+            tile(c,x-6.0,27.8,16.0,9.0,1.8,0,energy)
+            line(c,x+12.0,31.0,x+12.0,34.0,energy,1.4)
+            if s.charge <= 100 { line(c,x-3.5,32.3,x-3.5+11.0*s.charge.to_f64()/100.0,32.3,energy,4.3) }
+        }
+        let place = if s.ac { "AC" } else { "Battery" }
+        let level = if s.charge <= 100 { "$place  ${s.charge}%" } else { place }
+        label(c,x+16.0,31.5,102.0,level,c.button,TEXT,0)
+    }
+    hot_key(c,p,.Menu)
+    hot_key(c,p,.Hide)
+    for i in 0..3 { disc(c,431.5+6.5*i.to_f64(),32.0,1.45,TEXT) }
+    line(c,474.5,26.5,485.5,37.5,TEXT,1.6)
+    line(c,485.5,26.5,474.5,37.5,TEXT,1.6)
+}
+
+priv fn fan_mark(c:Canvas,key:Key,x:f64,y:f64,fg:u32) needs { Gdi } {
+    if key == .Auto {
+        arc(c,x,y,7.0,-40.0,278.0,fg,1.6)
+        line(c,x+5.5,y-5.0,x+5.0,y-0.4,fg,1.6)
+        line(c,x+5.5,y-5.0,x+9.0,y-2.0,fg,1.6)
+        disc(c,x,y,1.8,fg)
+    } else if key == .Boost {
+        for i in 0..2 {
+            let b = y+2.0-i.to_f64()*5.5
+            line(c,x-6.0,b+3.0,x,b-1.0,fg,1.8)
+            line(c,x,b-1.0,x+6.0,b+3.0,fg,1.8)
+        }
+    } else { brand(c,x,y,17.0,0.0,fg) }
+}
+
+priv fn button(c:Canvas,p:Panel,k:Key) needs { Gdi } {
+    let z = zone(k,battery(p))
+    let current_auto = p.editor && k == .Auto && marked(p,k)
+    let selected = (marked(p,k) && !current_auto) || k == .Apply
+    let allowed = enabled(p,k)
+    let hover = p.hot == k && allowed
+    let pressed = p.down == k && hover
+    let big = k == .Auto || k == .Boost || k == .Max
+    let plus = k == .CpuPlus || k == .GpuPlus
+    let stepper = plus || k == .CpuMinus || k == .GpuMinus
+    let y = z.y+if pressed { 1.0 } else { 0.0 }
+    let r = if stepper { 8.0 } else { 10.0 }
+    let hi = if selected {
+        if !allowed { 0xff294443 } else if pressed { 0xff38c5ac } else if hover { 0xffa6ffe8 } else { 0xff8bf7d8 }
+    } else if hover { 0xff344254 } else if !allowed { 0xff181e28 } else { 0xff242d3a }
+    let lo = if selected {
+        if !allowed { 0xff203438 } else if pressed { 0xff53d7bb } else if hover { MINT } else { 0xff4adfbe }
+    } else if hover { 0xff242f40 } else if !allowed { 0xff111722 } else { 0xff1a202b }
+    let outline = if current_auto && allowed { MINT } else if selected && allowed { 0xff7bf2ce } else if hover { 0xff556472 } else { 0xff303a46 }
+    let fg = if current_auto && allowed { MINT } else if selected && allowed { 0xff04251f } else if !allowed { FAINT } else { PAPER }
+    if selected && allowed && !pressed { tile(c,z.x-1.0,y-1.0,z.w+2.0,z.h+3.0,r+1.0,0x1964f1ce,0) }
+    rounded(c,z.x,y,z.w,z.h,r)
+    fade(c,point(z.x,y-1.0),point(z.x,y+z.h+1.0),hi,lo)
+    stop_path(c,0,outline,1.0)
+    focus_ring(c,p,k)
+    let cx = z.x+z.w*0.5
+    let cy = y+z.h*0.5
+    if stepper {
+        line(c,cx-5.0,cy,cx+5.0,cy,fg,1.6)
+        if plus { line(c,cx,cy-5.0,cx,cy+5.0,fg,1.6) }
+    } else if big {
+        fan_mark(c,k,cx-23.0,cy,fg)
+        label(c,z.x+23.0,cy-0.6,z.w-23.0,caption(k),c.button,fg,1)
+    } else { label(c,z.x,cy-0.6,z.w,caption(k),c.button,fg,1) }
+}
+
+priv fn thermal_hint(p:Panel) -> str {
+    if !fresh(p) { return "" }
+    if battery(p) { return "On battery" }
+    if !ready(p.report.supply) { return "Needs AC and 40% charge" }
+    if !cool(p.report.data.cpu_temp.to_u64(),p.report.data.gpu_temp.to_u64()) { return "Use Auto or Max" }
+    ""
+}
+
+priv fn controls(c:Canvas,p:Panel) needs { Gdi } {
+    label(c,18.0,314.0,144.0,"Power mode",c.value,PAPER,0)
+    let mode = p.report.data.profile.to_u64()
+    if fresh(p) && (mode == DEFAULT_MODE || (battery(p) && advanced(mode)) || (!battery(p) && mode == ECO)) {
+        label(c,130.0,315.0,106.0,profile_name(mode),c.tag,AZURE,0)
+    }
+    label(c,240.0,315.0,254.0,thermal_hint(p),c.tag,MUTED,2)
+    label(c,18.0,406.0,180.0,"Fan speed",c.value,PAPER,0)
+    let d = p.report.data
+    let detail = if marked(p,.Boost) { "CPU  ${d.cpu_boost}%     GPU  ${d.gpu_boost}%" }
+        else if battery(p) { "Connect AC for Boost or Max" } else { "" }
+    label(c,183.0,407.0,311.0,detail,c.tag,MUTED,2)
+    let choices:[Key;8] = [.Quiet,.Balanced,.Performance,.Turbo,.Eco,.Auto,.Boost,.Max]
+    for key in choices { if shown(p,key) { button(c,p,key) } }
+}
+
+priv fn slider(c:Canvas,p:Panel,cpu:bool) needs { Gdi } {
+    let key:Key = if cpu { .CpuTrack } else { .GpuTrack }
+    let y:f64 = if cpu { 352.0 } else { 392.0 }
+    let tint = if cpu { MINT } else { AZURE }
+    let val = if cpu { p.cpu } else { p.gpu }
+    let x = 128.0+245.0*(val.to_f64()-25.0)/70.0*p.reveal
+    label(c,18.0,y,55.0,if cpu { "CPU" } else { "GPU" },c.button,tint,0)
+    label(c,425.0,y,69.0,"$val%",c.value,PAPER,2)
+    line(c,128.0,y,373.0,y,0xff344050,5.0)
+    line(c,128.0,y,x,y,tint,5.0)
+    for i in 0..15 { disc(c,128.0+17.5*i.to_f64(),y,1.05,0x71071016) }
+    if p.hot == key || p.down == key { disc(c,x,y,14.0,alpha(tint,44)) }
+    disc(c,x,y,8.0,tint)
+    disc(c,x,y,4.0,0xff14232b)
+    focus_ring(c,p,key)
+}
+
+priv fn edit_controls(c:Canvas,p:Panel) needs { Gdi } {
+    label(c,18.0,315.0,152.0,"Fan boost",c.value,PAPER,0)
+    let hint = thermal_hint(p)
+    label(c,153.0,316.0,341.0,if hint.is_empty() { "Extra cooling above Auto" } else { hint },c.tag,MUTED,2)
+    slider(c,p,true)
+    slider(c,p,false)
+    let choices:[Key;7] = [.CpuMinus,.CpuPlus,.GpuMinus,.GpuPlus,.Auto,.Cancel,.Apply]
+    for k in choices { button(c,p,k) }
+}

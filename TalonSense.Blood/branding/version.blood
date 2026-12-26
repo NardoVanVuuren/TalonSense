@@ -1,0 +1,100 @@
+namespace branding
+
+// SPDX-License-Identifier: GPL-3.0-only
+// VS_VERSION_INFO is a tree of WORD-length records aligned on DWORD boundaries.
+// Replace compiler branding at packaging time. This module is never linked into
+// the dashboard and does not sign, install or run it.
+priv struct Block {
+    data:Vec<u8>
+    used:u64 = 0
+}
+
+priv fn put_at(mut v:Block,i:u64,n:u64) {
+    v.data[i] = (n%256).to_u8()
+    v.data[i+1] = ((n/256)%256).to_u8()
+}
+
+priv fn short(mut v:Block,n:u64) {
+    let index = v.used
+    put_at(mut v,index,n)
+    v.used += 2
+}
+
+priv fn dword_value(mut v:Block,n:u64) {
+    short(mut v,n%65536)
+    short(mut v,n/65536)
+}
+
+priv fn unicode(mut v:Block,text:str) {
+    for i in 0..text.len() { short(mut v,text.byte(i).to_u64()) }
+    short(mut v,0)
+}
+
+priv fn align4(mut v:Block) {
+    if v.used%4 != 0 { short(mut v,0) }
+}
+
+priv fn group_start(mut v:Block,key:str,n:u64,t:u64) -> u64 {
+    align4(mut v)
+    let at = v.used
+    short(mut v,0)
+    short(mut v,n)
+    short(mut v,t)
+    unicode(mut v,key)
+    align4(mut v)
+    at
+}
+
+priv fn group_end(mut v:Block,at:u64) {
+    let count = v.used-at
+    put_at(mut v,at,count)
+}
+
+priv fn field(mut v:Block,key:str,value:str) {
+    let at = group_start(mut v,key,value.len()+1,1)
+    unicode(mut v,value)
+    group_end(mut v,at)
+}
+
+priv fn version_info() -> Block {
+    let v = Block { data:Vec.filled<u8>(4096,0) }
+    let root = group_start(mut v,"VS_VERSION_INFO",52,0)
+    let fields:[u64;13] = [0xFEEF04BD,0x10000,2,0x10000,2,0x10000,0x3F,0,0x40004,1,0,0,0]
+    for n in fields { dword_value(mut v,n) }
+    let strings = group_start(mut v,"StringFileInfo",0,1)
+    let language = group_start(mut v,"040904B0",0,1)
+    field(mut v,"CompanyName","TalonSense contributors")
+    field(mut v,"FileDescription","TalonSense")
+    field(mut v,"FileVersion","0.2.1.0")
+    field(mut v,"InternalName","TalonSense")
+    field(mut v,"LegalCopyright","Copyright (C) 2026 TalonSense contributors")
+    field(mut v,"OriginalFilename","TalonSense.exe")
+    field(mut v,"ProductName","TalonSense")
+    field(mut v,"ProductVersion","0.2.1")
+    group_end(mut v,language)
+    group_end(mut v,strings)
+    let vars = group_start(mut v,"VarFileInfo",0,1)
+    let translation = group_start(mut v,"Translation",4,0)
+    short(mut v,1033)
+    short(mut v,1200)
+    group_end(mut v,translation)
+    group_end(mut v,vars)
+    group_end(mut v,root)
+    move v
+}
+
+priv fn version(handle:u64) -> bool needs { Resource } {
+    let v = version_info()
+    Resource.add(handle,16,1,1033,v.data,v.used.to_u32()) != 0
+}
+
+test "fixed Windows version resource structure" {
+    let v = version_info()
+    assert v.used > 600 && v.used < 4096
+    assert word(v.data,0) == v.used
+    assert word(v.data,2) == 52 && word(v.data,4) == 0
+    assert dword(v.data,40) == 0xFEEF04BD && dword(v.data,48) == 2
+    assert dword(v.data,52) == 0x10000
+    assert dword(v.data,56) == 2 && dword(v.data,60) == 0x10000
+    assert word(v.data,v.used-4) == 1033 && word(v.data,v.used-2) == 1200
+}
